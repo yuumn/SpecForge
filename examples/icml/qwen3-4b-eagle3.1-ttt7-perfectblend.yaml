@@ -94,7 +94,7 @@ training:
   max_grad_norm: 1.0
   seed: 0
   log_interval: 10
-  save_interval: 3000
+  save_interval: 500
   save_each_epoch: true
   max_checkpoints: 3
   dist_timeout: 30
