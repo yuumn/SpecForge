@@ -55,6 +55,7 @@ class OfflineCapturePlan:
     capture_method: str
     capture_layers: tuple[int, ...]
     layout: OfflineCaptureLayout
+    minimum_loss_tokens: int
     loss_mask_filter: Optional[Callable[[object], bool]]
 
 
@@ -277,6 +278,7 @@ def resolve_offline_capture_plan(
             capture_method=resolved.capture_method,
             capture_layers=resolved.capture_layers,
             layout=resolved.layout,
+            minimum_loss_tokens=resolved.minimum_loss_tokens,
             loss_mask_filter=resolved.loss_mask_filter,
         )
     model = {
@@ -300,6 +302,7 @@ def resolve_offline_capture_plan(
         capture_method=resolved.capture_method,
         capture_layers=resolved.capture_layers,
         layout=resolved.layout,
+        minimum_loss_tokens=resolved.minimum_loss_tokens,
         loss_mask_filter=resolved.loss_mask_filter,
     )
 
@@ -603,6 +606,7 @@ def main():
                 cache_key=cache_key,
                 is_preformatted=args.is_preformatted,
                 num_proc=args.build_dataset_num_proc,
+                minimum_valid_tokens=capture_plan.minimum_loss_tokens,
                 loss_mask_filter=capture_plan.loss_mask_filter,
             )
         if capture_plan.loss_mask_filter is not None and args.num_samples is not None:

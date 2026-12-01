@@ -46,14 +46,20 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 import time
 import traceback
 from collections import Counter, deque
+from dataclasses import replace
 from itertools import islice
 from typing import Iterable, List, Optional
 
-from specforge.runtime.contracts import SampleRef, consumer_dispatch_quantum
+from specforge.runtime.contracts import (
+    EPOCH_END_METADATA_KEY,
+    SampleRef,
+    consumer_dispatch_quantum,
+)
 from specforge.runtime.data_plane.streaming_ref_channel import StreamingRefChannel
 
 logger = logging.getLogger(__name__)
@@ -106,6 +112,8 @@ class RefDistributor:
         num_anchors: int,
         block_size: int,
         refs_per_rank_batch: Optional[int] = None,
+        save_each_epoch: bool = True,
+        prompts_per_epoch: Optional[int] = None,
         skip_ids: Optional[Iterable[str]] = None,
         requeued_ids: Optional[Iterable[str]] = None,
         worker_id: str = "ref-distributor",
@@ -158,6 +166,12 @@ class RefDistributor:
         self._sleep = sleep
         self._skip = set(skip_ids or ())
         self._requeued = set(requeued_ids or ())
+        self._save_each_epoch = save_each_epoch
+        if prompts_per_epoch is not None and prompts_per_epoch < 1:
+            raise ValueError("prompts_per_epoch must be positive")
+        self._prompts_per_epoch = prompts_per_epoch
+        self._next_epoch = 0
+        self._epoch_counts: Counter[int] = Counter()
         # Inboxes are EPHEMERAL (the ledger is the durable state): recreate them
         # fresh so a restarted run cannot replay a previous attempt's dispatch.
         # Rank 0 broadcasts setup success before any rank opens a reader.
@@ -182,6 +196,12 @@ class RefDistributor:
         for ref in replay:
             if ref.sample_id in self._skip or ref.sample_id in seen:
                 released.append(ref)
+            if (
+                self._save_each_epoch
+                and ref.sample_id in self._skip
+                and ref.sample_id not in seen
+            ):
+                self._count_epoch_ref(ref)
             seen.add(ref.sample_id)
         self.source.restore_consumed(
             len(released), sum(max(0, ref.estimated_bytes) for ref in released)
@@ -206,9 +226,50 @@ class RefDistributor:
     def inbox_path(inbox_dir: str, dp_rank: int) -> str:
         return os.path.join(inbox_dir, f"inbox-rank{dp_rank}.jsonl")
 
-    def _publish(self, inbox: StreamingRefChannel, refs: List[SampleRef]) -> None:
-        inbox.publish_batch(refs)
-        self._pending_bytes[inbox].extend(max(0, ref.estimated_bytes) for ref in refs)
+    def _count_epoch_ref(self, ref: SampleRef) -> bool:
+        """Advance past every consecutive epoch completed by this unique ref."""
+        size = ref.metadata.get("prompts_per_epoch", self._prompts_per_epoch)
+        if size is None:
+            return False
+        # Multi-epoch producers assign these task IDs before shuffling/capture.
+        match = re.fullmatch(r"epoch(\d{4,})-prompt\d{12,}", ref.source_task_id or "")
+        if match is None:
+            return False
+        if type(size) is not int or size < 1:
+            raise ValueError(f"invalid prompts_per_epoch for {ref.sample_id}: {size}")
+        if self._prompts_per_epoch is not None and size != self._prompts_per_epoch:
+            raise ValueError(
+                f"prompts_per_epoch changed from {self._prompts_per_epoch} to {size}"
+            )
+        self._prompts_per_epoch = size
+        self._epoch_counts[int(match[1])] += 1
+        completed = False
+        while self._epoch_counts[self._next_epoch] == size:
+            del self._epoch_counts[self._next_epoch]
+            self._next_epoch += 1
+            completed = True
+        return completed
+
+    def _publish_rank_batches(self, rank_batches: List[List[SampleRef]]) -> None:
+        # Count in actual dispatch order: capture workers finish out of order
+        # and two-window policies can move refs across an optimizer boundary.
+        epoch_end = False
+        for refs in rank_batches:
+            for ref in refs:
+                # Only the dispatcher can mark a collective save on every rank.
+                ref.metadata.pop(EPOCH_END_METADATA_KEY, None)
+                if self._save_each_epoch and self._count_epoch_ref(ref):
+                    epoch_end = True
+        for inbox, refs in zip(self._inboxes, rank_batches):
+            if epoch_end:
+                last = refs[-1]
+                refs[-1] = replace(
+                    last, metadata={**last.metadata, EPOCH_END_METADATA_KEY: True}
+                )
+            inbox.publish_batch(refs)
+            self._pending_bytes[inbox].extend(
+                max(0, ref.estimated_bytes) for ref in refs
+            )
 
     def _forward_consumed(self) -> bool:
         """Forward the count and bytes of the actual acknowledged inbox refs."""
@@ -329,6 +390,10 @@ class RefDistributor:
             source_drained = not raw
         if raw:
             progress = True
+            if self._prompts_per_epoch is None:
+                size = raw[0].metadata.get("prompts_per_epoch")
+                if type(size) is int and size > 0:
+                    self._prompts_per_epoch = size
             candidates = []
             for ref in raw:
                 if ref.sample_id in self._skip:
@@ -369,6 +434,18 @@ class RefDistributor:
                 count = consumer_dispatch_quantum(
                     self.dispatch_policy, self.dispatch_quantum
                 )
+                # Capture publishes complete epochs in order. Release the last
+                # single window immediately, before sorting refs across windows.
+                next_step_end = (
+                    len(self._skip) + self.stats["dispatched"] + self.dispatch_quantum
+                )
+                size = self._prompts_per_epoch
+                if (
+                    size
+                    and size % self.dispatch_quantum == 0
+                    and next_step_end % size == 0
+                ):
+                    count = self.dispatch_quantum
                 if source_drained:
                     count = min(
                         count,
@@ -388,8 +465,7 @@ class RefDistributor:
                         for offset in range(0, count, self.dispatch_quantum)
                     ]
                 for window in windows:
-                    for inbox, batch in zip(self._inboxes, window):
-                        self._publish(inbox, batch)
+                    self._publish_rank_batches(window)
                 self.stats["dispatched"] += count
                 progress = True
                 continue
@@ -397,8 +473,7 @@ class RefDistributor:
                 if queue.depth() < self.dispatch_quantum:
                     break
                 refs = queue.get(self.dispatch_quantum, timeout_s=0.0)
-                for inbox, batch in zip(self._inboxes, self._balanced_batches(refs)):
-                    self._publish(inbox, batch)
+                self._publish_rank_batches(self._balanced_batches(refs))
                 self.stats["dispatched"] += self.dispatch_quantum
                 progress = True
                 continue
@@ -420,8 +495,7 @@ class RefDistributor:
             rank_batches: List[List[SampleRef]] = [[] for _ in range(self.dp_size)]
             for index, ref in enumerate(self._window):
                 rank_batches[index % self.dp_size].append(ref)
-            for inbox, refs in zip(self._inboxes, rank_batches):
-                self._publish(inbox, refs)
+            self._publish_rank_batches(rank_batches)
             self.stats["dispatched"] += self.dispatch_round_quantum
             self._window_dispatched += self.dispatch_round_quantum
             self._window = []

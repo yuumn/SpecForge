@@ -1,0 +1,4 @@
+[submodule "sglang"]
+	path = sglang
+	url = https://github.com/yuumn/sglang.git
+	branch = release/v1.0.0-a100

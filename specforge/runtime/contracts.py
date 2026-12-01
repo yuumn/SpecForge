@@ -31,6 +31,9 @@ if TYPE_CHECKING:  # pragma: no cover - typing only, avoids a hard torch depende
 # Schema version bumped whenever the on-the-wire feature schema changes in a way
 # that makes older SampleRef records unreadable. Loaders gate on this.
 SCHEMA_VERSION = 1
+# Set by the online distributor for all ranks when a prompt epoch has been
+# fully assigned to this or earlier optimizer windows.
+EPOCH_END_METADATA_KEY = "is_epoch_end"
 
 RunMode = Literal["online", "offline"]
 DraftStrategyName = Literal[
@@ -204,6 +207,7 @@ def assert_no_tensors(obj: Any, *, _path: str = "<root>") -> None:
 
 __all__ = [
     "SCHEMA_VERSION",
+    "EPOCH_END_METADATA_KEY",
     "RunMode",
     "DraftStrategyName",
     "TargetRepr",

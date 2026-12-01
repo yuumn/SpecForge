@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 
 import torch
 
-from specforge.runtime.contracts import SampleRef, TrainBatch
+from specforge.runtime.contracts import EPOCH_END_METADATA_KEY, SampleRef, TrainBatch
 from specforge.runtime.data_plane.feature_store import FeatureStore
 from specforge.runtime.data_plane.sample_ref_queue import SampleRefQueue
 
@@ -329,14 +329,17 @@ class FeatureDataLoader:
                 )
                 for name, value in batch_tensors.items()
             }
+        metadata = {
+            "target_repr": refs[0].metadata.get("target_repr"),
+            "ttt_length": refs[0].metadata.get("ttt_length"),
+        }
+        if any(ref.metadata.get(EPOCH_END_METADATA_KEY) for ref in refs):
+            metadata[EPOCH_END_METADATA_KEY] = True
         return TrainBatch(
             sample_ids=[r.sample_id for r in refs],
             strategy=self.strategy,
             tensors=batch_tensors,
-            metadata={
-                "target_repr": refs[0].metadata.get("target_repr"),
-                "ttt_length": refs[0].metadata.get("ttt_length"),
-            },
+            metadata=metadata,
         )
 
     def _settle_incomplete_queue_batch(self, refs: List[SampleRef]) -> None:

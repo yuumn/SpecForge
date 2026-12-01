@@ -68,6 +68,7 @@ def _assemble_trainer(
     max_steps: Optional[int],
     total_steps: Optional[int] = None,
     save_interval: int,
+    save_each_epoch: bool = True,
     eval_interval: int = 0,
     eval_data_factory=None,
     logger,
@@ -147,6 +148,7 @@ def _assemble_trainer(
         max_steps=max_steps,
         total_steps=total_steps,
         save_interval=save_interval,
+        save_each_epoch=save_each_epoch,
         eval_interval=eval_interval,
         eval_data_factory=eval_data_factory,
         logger=logger,
@@ -213,15 +215,13 @@ def _shard_offline_refs(
     seed=0,
     epoch=0,
     shuffle=True,
+    samples_per_rank_step=None,
 ):
-    """Match ``DistributedSampler`` over metadata-only refs for one epoch.
+    """Shuffle metadata-only refs for one epoch and shard them by data rank.
 
-    Draft sequence-parallel peers must see the same sample, while independent
-    draft-DP replicas see disjoint samples. Without USP, trainer TP is fixed at
-    one and every rank is a distinct DP replica. Padding to an even number of
-    refs keeps every FSDP rank on the same number of collectives. The
-    caller rebuilds this plan with ``seed + epoch`` before applying a resume
-    seek, exactly like the legacy ``DistributedSampler.set_epoch`` lifecycle.
+    Training supplies the size of a local optimizer window so that each
+    epoch ends on a complete global update. Sequence-parallel peers share
+    the same data rank and receive the same refs.
     """
     refs = list(refs)
     dp_rank, dp_size = _data_dp_layout(topology, use_usp_preprocess)
@@ -232,12 +232,14 @@ def _shard_offline_refs(
         seed=seed,
         epoch=epoch,
         shuffle=shuffle,
+        samples_per_rank_step=samples_per_rank_step,
     )
     return [refs[index] for index in indices]
 
 
-def _distributed_sampler_indices(size, *, dp_rank, dp_size, seed, epoch, shuffle=True):
-    """Reproduce ``DistributedSampler(drop_last=False)`` index generation."""
+def _distributed_sampler_indices(
+    size, *, dp_rank, dp_size, seed, epoch, shuffle=True, samples_per_rank_step=None
+):
     import math
 
     import torch
@@ -250,6 +252,12 @@ def _distributed_sampler_indices(size, *, dp_rank, dp_size, seed, epoch, shuffle
         indices = torch.randperm(size, generator=generator).tolist()
     else:
         indices = list(range(size))
+
+    if samples_per_rank_step is not None:
+        from specforge.training.schedule import samples_per_epoch
+
+        total_size = samples_per_epoch(size, dp_size * samples_per_rank_step)
+        return indices[dp_rank:total_size:dp_size]
 
     total_size = math.ceil(size / dp_size) * dp_size
     padding_size = total_size - len(indices)
@@ -538,11 +546,13 @@ def _iter_epoch_online_prompt_batches(
     epoch: int,
     prompt_epochs: int,
     *,
+    prompts_per_epoch: int,
     seed: int = 0,
     batch_size: int = 4096,
 ):
     """Yield a shuffled epoch while bounding expanded token-list residency."""
     indices = _epoch_prompt_indices(prompts, epoch, seed=seed)
+    del indices[prompts_per_epoch:]
     for start in range(0, len(indices), batch_size):
         yield [
             _epoch_online_prompt(prompts[index], index, epoch, prompt_epochs)
@@ -643,6 +653,7 @@ def build_offline_runtime(
     max_steps: Optional[int] = None,
     total_steps: Optional[int] = None,
     save_interval: int = 0,
+    save_each_epoch: bool = True,
     eval_interval: int = 0,
     eval_hidden_states_path: Optional[str] = None,
     eval_data_factory=None,
@@ -691,6 +702,7 @@ def build_offline_runtime(
             use_usp_preprocess=use_usp_preprocess,
             seed=seed,
             epoch=epoch,
+            samples_per_rank_step=batch_size * accumulation_steps,
         )
 
     refs = refs_for_epoch(0)
@@ -731,6 +743,7 @@ def build_offline_runtime(
         max_steps=max_steps,
         total_steps=total_steps,
         save_interval=save_interval,
+        save_each_epoch=save_each_epoch,
         eval_interval=eval_interval,
         eval_data_factory=eval_data_factory,
         logger=logger,
@@ -777,6 +790,7 @@ def build_disagg_offline_runtime(
     max_steps: Optional[int] = None,
     total_steps: Optional[int] = None,
     save_interval: int = 0,
+    save_each_epoch: bool = True,
     eval_interval: int = 0,
     eval_hidden_states_path: Optional[str] = None,
     eval_data_factory=None,
@@ -817,6 +831,7 @@ def build_disagg_offline_runtime(
             use_usp_preprocess=use_usp_preprocess,
             seed=seed,
             epoch=epoch,
+            samples_per_rank_step=batch_size * accumulation_steps,
         )
 
     refs = refs_for_epoch(0)
@@ -861,6 +876,7 @@ def build_disagg_offline_runtime(
         max_steps=max_steps,
         total_steps=total_steps,
         save_interval=save_interval,
+        save_each_epoch=save_each_epoch,
         eval_interval=eval_interval,
         eval_data_factory=eval_data_factory,
         logger=logger,
@@ -892,8 +908,8 @@ def build_disagg_offline_runtime(
 # The online producer's prompt feeder tops the pending pool up whenever it
 # holds fewer than this many full rounds of capture slots (workers *
 # producer_concurrency * lease prompts), so servers never drain at an ingest
-# step or epoch boundary while the next step is normalized. The threshold is
-# capped at one prompt_ingest_batch_size (or one round, if larger) so wide
+# step while the next step is normalized. The threshold is capped at one
+# prompt_ingest_batch_size (or one round, if larger) so wide
 # lease/concurrency configs keep the ingest batch as their residency bound.
 _ONLINE_PROMPT_REFILL_ROUNDS = 4
 
@@ -929,6 +945,7 @@ def build_disagg_online_producer(
     prompt_epochs: int = 1,
     prompt_seed: int = 0,
     prompt_ingest_batch_size: int = 4096,
+    global_batch_size: Optional[int] = None,
 ):
     """Producer side of an ONLINE disaggregated run (rollout pool).
 
@@ -961,10 +978,11 @@ def build_disagg_online_producer(
     fewer than ``min(_ONLINE_PROMPT_REFILL_ROUNDS * slots,
     max(prompt_ingest_batch_size, slots))`` prompts are pending (``slots =
     workers * producer_concurrency * lease``), in steps of at most that
-    threshold (and at most ``prompt_ingest_batch_size``), so no server idles
-    at a chunk or epoch boundary. Fewer than two ingest batches are pending at
-    once unless one round of slots alone exceeds a batch (plus the prompts
-    already leased).
+    threshold (and at most ``prompt_ingest_batch_size``). Fewer than two ingest
+    batches are pending at once unless one round of slots alone exceeds a batch
+    (plus the prompts already leased). With ``global_batch_size`` set, each
+    shuffled pass drops its incomplete optimizer batch before capture. The next
+    pass starts once all retained refs from the current epoch are published.
 
     Failure semantics: a worker whose source raises (dead/unreachable server)
     has already failed its leases retryable — the surviving workers re-lease
@@ -988,6 +1006,7 @@ def build_disagg_online_producer(
         FlowControlLimits,
         ProducerFlowControl,
     )
+    from specforge.training.schedule import samples_per_epoch
 
     def producer_timing(message: str) -> None:
         print(
@@ -1051,10 +1070,16 @@ def build_disagg_online_producer(
     if not hasattr(prompts, "__len__") or not hasattr(prompts, "__getitem__"):
         prompts = list(prompts)
     base_prompt_count = len(prompts)
+    prompts_per_epoch = (
+        base_prompt_count
+        if global_batch_size is None
+        else samples_per_epoch(base_prompt_count, global_batch_size)
+    )
     producer_timing(
         "build_disagg_online_producer enter "
         f"algorithm={algorithm.name} modality={modality} "
         f"base_prompts={base_prompt_count} "
+        f"prompts_per_epoch={prompts_per_epoch} "
         f"prompt_epochs={prompt_epochs} "
         f"prompt_ingest_batch_size={prompt_ingest_batch_size} "
         f"lease={worker_lease} workers={num_rollout_workers} "
@@ -1200,10 +1225,10 @@ def build_disagg_online_producer(
         # then finishes long before the remaining pool drains, however large
         # prompt_ingest_batch_size (the residency bound) is.
         feed_size = min(prompt_ingest_batch_size, refill_threshold)
-        chunks_per_epoch = -(-base_prompt_count // feed_size)
+        chunks_per_epoch = -(-prompts_per_epoch // feed_size)
         total_chunks = prompt_epochs * chunks_per_epoch
         round_budget = max_rounds * max(
-            1, prompt_epochs * -(-base_prompt_count // prompt_ingest_batch_size)
+            1, prompt_epochs * -(-prompts_per_epoch // prompt_ingest_batch_size)
         )
 
         def pool_drained() -> bool:
@@ -1272,6 +1297,9 @@ def build_disagg_online_producer(
                     if cleanup_errors:
                         message += f"; cleanup errors={cleanup_errors}"
                     raise MemoryError(message)
+                if prompt_epochs > 1:
+                    for ref in refs:
+                        ref.metadata["prompts_per_epoch"] = prompts_per_epoch
                 _publish_refs_with_cleanup(
                     channel=channel,
                     feature_store=feature_store,
@@ -1500,6 +1528,7 @@ def build_disagg_online_producer(
                     prompts,
                     epoch,
                     prompt_epochs,
+                    prompts_per_epoch=prompts_per_epoch,
                     seed=prompt_seed,
                     batch_size=feed_size,
                 )
@@ -1524,6 +1553,19 @@ def build_disagg_online_producer(
                 if should_stop is not None and should_stop():
                     feed["stopped"] = True
                     return
+                if (
+                    global_batch_size is not None
+                    and feed["ingested"] % chunks_per_epoch == 0
+                ):
+                    # Capture completions and retries may be out of lease order.
+                    # Wait for publication, not consumption, before the next epoch.
+                    completed_epochs = feed["ingested"] // chunks_per_epoch
+                    if state["produced"] < completed_epochs * prompts_per_epoch:
+                        if controller.status()["prompts_failed"]:
+                            # Close ingestion so active workers drain and the
+                            # existing terminal-failure path reports the loss.
+                            feed["exhausted"] = True
+                        return
                 chunk = next(plan_chunks, None)
                 if chunk is not None:
                     ingest_prompt_batch(*chunk)
@@ -1664,6 +1706,8 @@ def build_disagg_online_consumer(
     max_steps: Optional[int] = None,
     total_steps: Optional[int] = None,
     save_interval: int = 0,
+    save_each_epoch: bool = True,
+    prompts_per_epoch: Optional[int] = None,
     eval_interval: int = 0,
     eval_data_factory=None,
     collate_fn=None,
@@ -1839,6 +1883,8 @@ def build_disagg_online_consumer(
                 feature_store=feature_store,
                 refs_per_rank_step=batch_size * accumulation_steps,
                 refs_per_rank_batch=batch_size,
+                save_each_epoch=save_each_epoch,
+                prompts_per_epoch=prompts_per_epoch,
                 dispatch_policy=consumer_dispatch,
                 num_anchors=dispatch_num_anchors,
                 block_size=_resolve_dispatch_block_size(draft_model),
@@ -2026,6 +2072,7 @@ def build_disagg_online_consumer(
             max_steps=max_steps,
             total_steps=total_steps,
             save_interval=save_interval,
+            save_each_epoch=save_each_epoch,
             eval_interval=eval_interval,
             eval_data_factory=eval_data_factory,
             logger=logger,

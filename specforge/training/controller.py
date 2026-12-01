@@ -27,7 +27,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 import torch
 
-from specforge.runtime.contracts import TrainBatch
+from specforge.runtime.contracts import EPOCH_END_METADATA_KEY, TrainBatch
 from specforge.training.contracts import (
     EPOCH_METADATA_KEY,
     RankFailure,
@@ -202,6 +202,7 @@ class TrainerController:
         run_id: str,
         output_dir: str = "./output",
         save_interval: int = 0,
+        save_each_epoch: bool = False,
         eval_interval: int = 0,
         eval_data_factory: Optional[
             Callable[[], Optional[Iterable[TrainBatch]]]
@@ -241,6 +242,8 @@ class TrainerController:
         self.run_id = run_id
         self.output_dir = output_dir
         self.save_interval = save_interval
+        self.save_each_epoch = save_each_epoch
+        self._pending_epoch_checkpoint = False
         self.eval_interval = eval_interval
         self.eval_data_factory = eval_data_factory
         self.log_interval = log_interval
@@ -511,8 +514,9 @@ class TrainerController:
             is_best = bool(
                 eval_metrics and self._checkpoint_manager().is_better(eval_metrics)
             )
-            if interval_hit or is_best:
+            if interval_hit or is_best or self._pending_epoch_checkpoint:
                 self.save_checkpoint(self.global_step)
+            self._pending_epoch_checkpoint = False
             if is_best:
                 self._checkpoint_manager().update_best(self.global_step, eval_metrics)
             if progress is not None:
@@ -548,6 +552,7 @@ class TrainerController:
         resumed = time.perf_counter()
         for epoch in range(self.epoch, self.num_epochs):
             self.epoch = epoch
+            initial_micro_step = self.micro_step
             if hasattr(data, "set_epoch"):
                 data.set_epoch(epoch)
             stream: Iterable[TrainBatch] = data
@@ -579,6 +584,10 @@ class TrainerController:
                 self._epoch_batch += 1
                 self._epoch_samples += len(batch.sample_ids)
                 self.micro_step += 1
+                # Online consumers see one stream. The distributor marks the
+                # same optimizer window on every rank as prompt epochs finish.
+                if self.save_each_epoch and batch.metadata.get(EPOCH_END_METADATA_KEY):
+                    self._pending_epoch_checkpoint = True
                 if self.ack_fn is not None:
                     self._pending_ack.extend(batch.sample_ids)
                 self._step_profiler.before_micro_step(self.global_step)
@@ -600,6 +609,15 @@ class TrainerController:
             # work, not epoch ``N`` at batch zero (which would replay that
             # entire epoch on resume).
             self.epoch = epoch + 1
+            if self.save_each_epoch and self.micro_step > initial_micro_step:
+                if self.micro_step % self.accumulation_steps:
+                    # This epoch ended inside a window. Its last gradients
+                    # become durable together with the start of the next pass.
+                    self._pending_epoch_checkpoint = True
+                elif self.last_checkpoint_step != self.global_step:
+                    # The previous window has committed. Save before pulling
+                    # another batch and advancing the recoverable data cursor.
+                    self.save_checkpoint(self.global_step)
         self._perf.stream_s += time.perf_counter() - resumed
 
     def close_profiler(self) -> None:

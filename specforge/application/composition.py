@@ -30,6 +30,7 @@ class ResolvedOfflineCapture:
     capture_method: str
     capture_layers: tuple[int, ...]
     layout: OfflineCaptureLayout
+    minimum_loss_tokens: int
     loss_mask_filter: Callable[[object], bool] | None
 
 
@@ -127,6 +128,7 @@ def resolve_offline_capture(
         capture_method=offline.capture_layout.capture_method,
         capture_layers=layers,
         layout=offline.capture_layout,
+        minimum_loss_tokens=model_provider.minimum_loss_tokens(cfg, draft_config),
         loss_mask_filter=model_provider.loss_mask_filter,
     )
 
