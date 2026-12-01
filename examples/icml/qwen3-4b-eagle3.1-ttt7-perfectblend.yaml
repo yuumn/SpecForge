@@ -1,0 +1,137 @@
+# Qwen3-4B EAGLE3.1，训练参数参照 DeepSpec/config/eagle3/eagle3_qwen3_4b.py。
+model:
+  target_model_path: /home/yeh/workspace/icml/models/Qwen/Qwen3-4B
+  target_backend: sglang
+  torch_dtype: bfloat16
+  embedding_key: model.embed_tokens.weight
+  lm_head_key: model.embed_tokens.weight  # Qwen3-4B 的输入和输出共用权重。
+  # 在线 EAGLE 需要采集端和训练端共享词表映射。在新环境中，从 SpecForge 根目录生成恒等映射：
+  # mkdir -p cache/icml
+  # python -c 'import torch; from specforge.modeling.draft.models.vocabulary import DraftVocabulary; v = DraftVocabulary(vocab_size=151936, draft_vocab_size=151936); torch.save(v.state_dict(), "cache/icml/qwen3-4b-full-vocab.pt")'
+  vocab_mapping_path: /home/yeh/workspace/icml/SpecForge/cache/icml/qwen3-4b-full-vocab.pt
+  sglang_max_running_requests: 8
+  sglang_max_prefill_tokens: 4096
+
+draft:
+  architectures: [Eagle3DraftModel]
+  hidden_size: 2560
+  vocab_size: 151936
+  draft_vocab_size: 151936
+  max_position_embeddings: 40960
+  tie_word_embeddings: false
+  num_hidden_layers: 1
+  attention:
+    type: gqa
+    num_attention_heads: 32
+    num_key_value_heads: 8
+    head_dim: 128
+    qk_norm: false
+    qk_norm_position: before_rope
+    qk_norm_scope: head
+    qk_norm_config: null
+    attention_bias: false
+    output_gate: false
+    is_causal: true
+    sliding_window: null
+    attention_dropout: 0.0
+  mlp:
+    type: dense
+    intermediate_size: 9728
+    hidden_act: silu
+  norm_config:
+    type: rms
+    has_weight: true
+    eps: 1.0e-6
+    weight_offset: 0
+  residual_config:
+    type: standard
+  rope_parameters:
+    rope_type: default
+    interleaved: false
+    rope_theta: 1000000
+    partial_rotary_factor: 1.0
+  spec_config:
+    target_features:
+      hidden_size: 2560
+      target_layer_ids: [1, 9, 17, 25, 33]
+    normalize_features: true
+    norm_output: true
+  target_bindings: [embed_tokens]
+
+# 与 DeepSpec 一致，输出头使用目标模型的完整词表权重，并在训练中冻结。
+initialization:
+  from_target:
+    lm_head.weight: model.embed_tokens.weight
+
+data:
+  train_data_path: /home/yeh/workspace/icml/DeepSpec/train_datasets/qwen3_4b/perfectblend_train_regen.jsonl
+  chat_template: qwen
+  max_length: 4096
+  build_dataset_num_proc: 16
+  dataloader_num_workers: 4
+  cache_dir: /home/yeh/workspace/icml/SpecForge/cache/icml/qwen3-4b-perfectblend-qwen-4096
+
+training:
+  objective: eagle3
+  objective_options:
+    ttt_length: 7
+    depth_decay: 0.8
+  loss:
+    terms:
+      token:
+        kind: soft_ce
+    execution:
+      chunk_size: 32  # 按 token 分块计算全词表蒸馏损失。
+  frozen: [lm_head]
+  attention_backend: flex_attention
+  fsdp_sharding: NO_SHARD
+  batch_size: 1
+  accumulation_steps: 128  # 4 个训练 rank × 每卡 1 条 × 累积 128 次 = 全局 batch 512。
+  num_epochs: 10
+  learning_rate: 0.0006
+  warmup_ratio: 0.04
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  seed: 0
+  log_interval: 10
+  save_interval: 3000
+  save_each_epoch: true
+  max_checkpoints: 3
+  dist_timeout: 30
+
+tracking:
+  report_to: wandb
+  wandb_project: specforge-qwen3-4b-eagle3.1-ttt7
+  # 启动时可追加参数 "tracking.wandb_name=qwen3-4b-eagle3.1-ttt7-perfectblend-$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)"
+  wandb_name: qwen3-4b-eagle3.1-ttt7-perfectblend
+
+run_id: qwen3-4b-eagle3.1-ttt7-perfectblend
+output_dir: /home/yeh/workspace/icml/checkpoints/SpecForge_checkpoints/qwen3-4b-eagle3.1-ttt7-perfectblend
+
+# 队列需容纳一次优化器更新所用的 512 条样本。
+runtime:
+  producer_lease: 4
+  producer_concurrency: 2
+  in_flight_high_watermark: 544
+  in_flight_low_watermark: 512
+
+deployment:
+  mode: disaggregated
+  trainer:
+    nnodes: 1
+    nproc_per_node: 4
+  disaggregated:
+    backend: mooncake
+    server_capture: plugin
+    control_dir: /home/yeh/workspace/icml/SpecForge/outputs/icml/qwen3-4b-eagle3.1-ttt7-perfectblend/control
+    managed_local:
+      trainer_cuda_visible_devices: ["1", "2", "3", "5"]
+      mooncake:
+        protocol: tcp
+        global_segment_size_bytes: 51539607552
+        local_buffer_size_bytes: 1073741824
+      capture_servers:
+        - port: 30000
+          cuda_visible_devices: ["0"]
+          tp_size: 1
+          mem_fraction_static: 0.55
