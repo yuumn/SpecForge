@@ -205,3 +205,4 @@ wandb/
 
 # specforge benchmark reports
 benchmark_results/
+.test

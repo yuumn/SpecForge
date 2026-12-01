@@ -72,7 +72,7 @@ def capture_layers(cfg, draft, target_config):
 
 
 def minimum_loss_tokens(cfg, draft, *, count):
-    return count
+    return max(cfg.data.minimum_loss_tokens, count)
 
 
 def _objective_settings(cfg):

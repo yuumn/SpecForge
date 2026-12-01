@@ -1,0 +1,172 @@
+# 单机在线训练。两份 Qwen3-4B 分别在 GPU 2、3 做 prefill，四个训练 rank 使用 GPU 4 至 7。
+model:
+  target_model_path: /home/yeh/workspace/icml/models/Qwen/Qwen3-4B
+  target_backend: sglang
+  torch_dtype: bfloat16
+  embedding_key: model.embed_tokens.weight
+  lm_head_key: model.embed_tokens.weight  # 目标 checkpoint 将输出权重与词嵌入绑定。
+  sglang_max_running_requests: 8
+  # 五层 BF16 辅助特征每个 token 占 25 KiB，限制每次回传的锁页内存分配。
+  sglang_max_prefill_tokens: 4096
+
+# DeepSpec dflash_qwen3_4b.py 每个锚点预测 7 个 token。SpecForge DFlash 将锚点也计入块长。
+draft:
+  schema_version: 1
+  model_type: specforge_draft
+  architectures:
+  - DFlashDraftModel
+  extensions: []
+  hidden_size: 2560
+  vocab_size: 151936
+  draft_vocab_size: 151936
+  max_position_embeddings: 40960
+  initializer_range: 0.02
+  tie_word_embeddings: false
+  attention_configs:
+    full_attention:
+      type: gqa
+      rope_parameters: null
+      num_attention_heads: 32
+      num_key_value_heads: 8
+      head_dim: 128
+      qk_norm: true
+      qk_norm_position: before_rope
+      qk_norm_scope: head
+      qk_norm_config: null
+      attention_bias: false
+      output_gate: false
+      is_causal: false
+      sliding_window: null
+      attention_dropout: 0.0
+  mlp_configs:
+    default:
+      type: dense
+      intermediate_size: 9728
+      hidden_act: silu
+  conv_configs: {}
+  layer_configs:
+    full_attention:
+      attention: full_attention
+      mlp: default
+      sublayer_conv: null
+  layer_types:
+  - full_attention
+  - full_attention
+  - full_attention
+  - full_attention
+  - full_attention
+  num_hidden_layers: 5
+  norm_config:
+    type: rms
+    has_weight: true
+    eps: 1.0e-06
+    weight_offset: 0
+  residual_config:
+    type: standard
+  rope_parameters:
+    rope_type: default
+    interleaved: false
+    rope_theta: 1000000
+    partial_rotary_factor: 1.0
+  spec_config:
+    block:
+      block_size: 8
+    target_features:
+      hidden_size: 2560
+      mask_token_id: 151669
+      target_layer_ids:
+      - 1
+      - 9
+      - 17
+      - 25
+      - 33
+  target_bindings:
+  - embed_tokens
+  - lm_head
+  target_logit_transform:
+    type: none
+
+data:
+  train_data_path: /home/yeh/workspace/icml/DeepSpec/train_datasets/qwen3_4b/perfectblend_train_regen.jsonl
+  chat_template: qwen  # 与 DeepSpec 使用相同的默认 system prompt 和 assistant 监督范围。
+  max_length: 4096
+  minimum_loss_tokens: 14  # 截断后至少保留 14 个参与监督的 token。
+  build_dataset_num_proc: 16
+  dataloader_num_workers: 4
+  # 此目录用于预处理后的数据。原始 Arrow 缓存由 HF_DATASETS_CACHE 指定。
+  cache_dir: /home/yeh/workspace/icml/SpecForge/cache/icml/qwen3-4b-perfectblend-qwen-4096
+
+training:
+  objective: dflash
+  objective_options:
+    num_anchors: 512
+    teacher_metrics: true  # 用目标模型的最后一层统计接受率，损失仍为下方的 CE。
+  loss:
+    terms:
+      token:
+        kind: ce
+        coefficient: 1.0
+    execution:
+      chunk_size: 32
+  weighting:
+    kind: dpace
+    alpha: 0.5
+  attention_backend: flex_attention
+  fsdp_sharding: NO_SHARD
+  batch_size: 1
+  accumulation_steps: 128  # 每次更新用 4 个训练 rank × 每卡 1 条 × 128 次累积 = 512 条样本。
+  num_epochs: 10
+  learning_rate: 0.0006
+  weight_decay: 0.0
+  warmup_ratio: 0.04
+  max_grad_norm: 1.0
+  seed: 42
+  log_interval: 10
+  save_interval: 500
+  save_each_epoch: true
+  max_checkpoints: 3  # 对齐 DeepSpec 可恢复训练的 checkpoint 数量。
+  dist_timeout: 30
+
+tracking:
+  report_to: wandb
+  wandb_project: specforge-qwen3-4b-dflash
+  # 启动时可追加参数 "tracking.wandb_name=qwen3-4b-dflash-b8-perfectblend-$(TZ=Asia/Shanghai date +%Y%m%d-%H%M%S)"
+  wandb_name: qwen3-4b-dflash-b8-perfectblend
+
+run_id: qwen3-4b-dflash-b8-perfectblend
+output_dir: /home/yeh/workspace/icml/checkpoints/SpecForge_checkpoints/qwen3-4b-dflash-b8-perfectblend
+
+# 高低水位都需容纳一次完整更新的 512 条样本，高水位另留 32 条供采集。
+runtime:
+  producer_lease: 4
+  producer_concurrency: 2
+  in_flight_high_watermark: 544
+  in_flight_low_watermark: 512
+
+deployment:
+  mode: disaggregated
+  trainer:
+    nnodes: 1
+    nproc_per_node: 4
+  disaggregated:
+    backend: mooncake
+    server_capture: plugin
+    control_dir: /home/yeh/workspace/icml/SpecForge/outputs/icml/qwen3-4b-dflash-b8-perfectblend/control
+    managed_local:
+      trainer_cuda_visible_devices: ["4", "5", "6", "7"]
+      mooncake:
+        protocol: tcp
+        # 各实例贡献 48 GiB 主机内存。4096 token 的五层特征和最后一层合计 120 MiB/条。
+        global_segment_size_bytes: 51539607552
+        local_buffer_size_bytes: 1073741824
+      # 采集端需要兼容 A100 驱动的 SGLang 内核和 specforge-sglang-capture 插件。
+      # 若单独安装了采集环境，可在每个服务条目里用 python_executable 指向该环境的 Python。
+      capture_servers:
+        - port: 30000
+          cuda_visible_devices: ["2"]
+          tp_size: 1
+          mem_fraction_static: 0.55
+        - port: 30001
+          cuda_visible_devices: ["3"]
+          tp_size: 1
+          mem_fraction_static: 0.55

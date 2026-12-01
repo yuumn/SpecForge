@@ -283,21 +283,20 @@ def _online_prompt_seed(cfg: Config) -> int:
 
 def _online_schedule_payload(cfg: Config, *, num_prompts: int) -> dict:
     """Describe the exact finite online schedule prepared by the producer."""
-    from specforge.training.schedule import resolve_online_total_steps
+    from specforge.training.schedule import samples_per_epoch
 
     trainer = cfg.deployment.trainer
     dp_size = trainer.nnodes * trainer.nproc_per_node
-    total_steps = resolve_online_total_steps(
-        num_prompts=num_prompts,
-        prompt_epochs=cfg.training.num_epochs,
-        dp_size=dp_size,
-        batch_size=cfg.training.batch_size,
-        accumulation_steps=cfg.training.accumulation_steps,
+    global_batch_size = (
+        dp_size * cfg.training.batch_size * cfg.training.accumulation_steps
     )
+    kept = samples_per_epoch(num_prompts, global_batch_size)
     return {
         "version": 1,
-        "total_steps": total_steps,
+        "total_steps": (kept // global_batch_size) * cfg.training.num_epochs,
         "num_prompts": num_prompts,
+        "global_batch_size": global_batch_size,
+        "prompts_per_epoch": kept,
         "prompt_epochs": cfg.training.num_epochs,
         "prompt_seed": _online_prompt_seed(cfg),
         "dp_size": dp_size,
@@ -306,7 +305,7 @@ def _online_schedule_payload(cfg: Config, *, num_prompts: int) -> dict:
     }
 
 
-def _read_online_total_steps(cfg: Config, channel_path: str) -> int:
+def _read_online_schedule(cfg: Config, channel_path: str) -> dict:
     """Read and validate the producer-owned online schedule contract."""
     schedule_path = channel_path + _ONLINE_SCHEDULE_SUFFIX
     _wait_for(
@@ -347,7 +346,11 @@ def _read_online_total_steps(cfg: Config, channel_path: str) -> int:
             f"online schedule record {schedule_path} has invalid "
             f"total_steps={total_steps!r}"
         )
-    return total_steps
+    return payload
+
+
+def _read_online_total_steps(cfg: Config, channel_path: str) -> int:
+    return _read_online_schedule(cfg, channel_path)["total_steps"]
 
 
 def _optional_timeout_s(name: str) -> Optional[float]:
@@ -592,6 +595,7 @@ def _build_offline(
             max_steps=cfg.training.max_steps,
             total_steps=cfg.training.total_steps,
             save_interval=cfg.training.save_interval,
+            save_each_epoch=cfg.training.save_each_epoch,
             eval_interval=cfg.training.eval_interval,
             eval_hidden_states_path=cfg.data.eval_hidden_states_path or None,
             logger=logger,
@@ -723,8 +727,8 @@ def _build_online(
                 raise ValueError(
                     f"no prompts satisfy {algorithm.name} training eligibility"
                 )
+            schedule = _online_schedule_payload(cfg, num_prompts=len(prompts))
             if cfg.training.total_steps is None and cfg.training.max_steps is None:
-                schedule = _online_schedule_payload(cfg, num_prompts=len(prompts))
                 _write_control(
                     channel_path + _ONLINE_SCHEDULE_SUFFIX,
                     json.dumps(schedule, sort_keys=True),
@@ -777,6 +781,7 @@ def _build_online(
                 mtp_hidden_size=mtp_hidden_size,
                 prompt_epochs=cfg.training.num_epochs,
                 prompt_seed=_online_prompt_seed(cfg),
+                global_batch_size=schedule["global_batch_size"],
                 lease=cfg.runtime.producer_lease,
                 in_flight_high_watermark=in_flight_high_watermark,
                 in_flight_low_watermark=in_flight_low_watermark,
@@ -896,8 +901,13 @@ def _build_online(
         from specforge.launch import build_disagg_online_consumer
 
         total_steps = cfg.training.total_steps
+        prompts_per_epoch = None
         if total_steps is None and cfg.training.max_steps is None:
-            total_steps = _read_online_total_steps(cfg, channel_path)
+            schedule = _read_online_schedule(cfg, channel_path)
+            total_steps = schedule["total_steps"]
+            prompts_per_epoch = schedule.get(
+                "prompts_per_epoch", schedule.get("num_prompts")
+            )
         bundle = build_model_bundle(cfg)
         trainer = build_disagg_online_consumer(
             algorithm=algorithm,
@@ -915,6 +925,8 @@ def _build_online(
             max_steps=cfg.training.max_steps,
             total_steps=total_steps,
             save_interval=cfg.training.save_interval,
+            save_each_epoch=cfg.training.save_each_epoch,
+            prompts_per_epoch=prompts_per_epoch,
             idle_timeout_s=float(os.environ.get("DISAGG_IDLE_TIMEOUT", "0")) or None,
             metadata_db_path=_consumer_database_path(cfg),
             logger=logger,

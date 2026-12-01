@@ -421,6 +421,8 @@ class DataConfig(StrictConfigModel):
     #: offline evaluation — directory of precomputed hidden-state .ckpt files.
     eval_hidden_states_path: str = ""
     max_length: int = Field(default=2048, gt=0)
+    #: Minimum supervised tokens in a sample after truncation, in addition to objective requirements.
+    minimum_loss_tokens: int = Field(default=14, ge=0)
     chat_template: str = "llama3"
     is_preformatted: bool = False
     train_only_last_turn: bool = False
@@ -1114,6 +1116,8 @@ class TrainingConfig(StrictConfigModel):
     sp_ring_size: int = Field(default=1, gt=0)
     dist_timeout: int = Field(default=10, gt=0)
     save_interval: int = Field(default=0, ge=0)
+    #: Save at the first committed optimizer step that completes an epoch.
+    save_each_epoch: bool = True
     #: Run a full evaluation pass every N optimizer steps (0 = disabled).
     eval_interval: int = Field(default=0, ge=0)
     log_interval: int = Field(default=50, gt=0)

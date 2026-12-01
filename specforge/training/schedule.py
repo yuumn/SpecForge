@@ -5,6 +5,19 @@ from __future__ import annotations
 from typing import Optional
 
 
+def samples_per_epoch(num_samples: int, global_batch_size: int) -> int:
+    """Number of samples in complete optimizer batches from a single epoch."""
+    if global_batch_size < 1:
+        raise ValueError(f"global_batch_size must be positive, got {global_batch_size}")
+    kept = num_samples // global_batch_size * global_batch_size
+    if kept < 1:
+        raise ValueError(
+            f"one epoch produces no optimizer step: samples={num_samples}, "
+            f"global_batch_size={global_batch_size}"
+        )
+    return kept
+
+
 def resolve_total_steps(
     *,
     total_steps: Optional[int],
@@ -24,16 +37,14 @@ def resolve_total_steps(
             "a streaming training run requires training.total_steps or "
             "training.max_steps so optimizer and loss schedules share a horizon"
         )
-
-    micro_batches_per_epoch = num_samples // batch_size
-    optimizer_steps = (micro_batches_per_epoch * num_epochs) // accumulation_steps
-    if optimizer_steps < 1:
+    if num_epochs < 1:
         raise ValueError(
-            "training data produces no optimizer step: "
-            f"samples={num_samples}, batch_size={batch_size}, "
-            f"accumulation_steps={accumulation_steps}, num_epochs={num_epochs}"
+            f"training data produces no optimizer step: num_epochs={num_epochs}"
         )
-    return optimizer_steps
+
+    samples_per_step = batch_size * accumulation_steps
+    kept = samples_per_epoch(num_samples, samples_per_step)
+    return (kept // samples_per_step) * num_epochs
 
 
 def resolve_online_total_steps(
@@ -46,9 +57,7 @@ def resolve_online_total_steps(
 ) -> int:
     """Resolve the optimizer horizon for one finite online prompt plan.
 
-    The online distributor emits only complete global optimizer windows.  Its
-    tail policy therefore matches integer division by the exact dispatch
-    quantum used here.
+    Each epoch supplies a whole number of global optimizer windows.
     """
     values = {
         "num_prompts": num_prompts,
@@ -63,17 +72,9 @@ def resolve_online_total_steps(
             "online schedule inputs must be positive integers, got " f"{invalid}"
         )
 
-    total_prompts = int(num_prompts) * int(prompt_epochs)
     global_optimizer_quantum = int(dp_size) * int(batch_size) * int(accumulation_steps)
-    total_steps = total_prompts // global_optimizer_quantum
-    if total_steps < 1:
-        raise ValueError(
-            "online prompt plan produces no optimizer step: "
-            f"prompts={num_prompts}, prompt_epochs={prompt_epochs}, "
-            f"dp_size={dp_size}, batch_size={batch_size}, "
-            f"accumulation_steps={accumulation_steps}"
-        )
-    return total_steps
+    kept = samples_per_epoch(int(num_prompts), global_optimizer_quantum)
+    return (kept // global_optimizer_quantum) * int(prompt_epochs)
 
 
 def validate_fixed_accumulation_plan(
@@ -86,21 +87,20 @@ def validate_fixed_accumulation_plan(
 ) -> None:
     """Reject a known partial accumulation before model/optimizer assembly.
 
-    Fixed-ref loaders drop an incomplete sample batch. Gradient accumulation,
-    however, spans epochs. If natural exhaustion would leave a partial
-    optimizer window, training cannot commit that work durably; detect it up
-    front unless an explicit ``max_steps`` cap stops at an earlier complete
-    boundary.
+    Public offline builders trim before sharding. Direct callers supplying
+    their own rank-local ref plan must also end each epoch on a full window,
+    unless training stops before reaching the first partial window.
     """
-    micro_batches = (int(num_samples) // int(batch_size)) * int(num_epochs)
+    samples_per_epoch(num_samples, batch_size * accumulation_steps)
+    micro_batches = int(num_samples) // int(batch_size)
     complete_steps, remainder = divmod(micro_batches, int(accumulation_steps))
     stops_before_remainder = max_steps is not None and int(max_steps) <= complete_steps
     if remainder and not stops_before_remainder:
         raise ValueError(
             "fixed training plan ends with incomplete gradient accumulation: "
-            f"{micro_batches} micro-batches across {num_epochs} epoch(s) is not "
-            f"divisible by accumulation_steps={accumulation_steps} "
-            f"(remainder={remainder}); adjust batch/accumulation/epochs or set "
+            f"each of {num_epochs} epoch(s) supplies {micro_batches} micro-batches "
+            f"with accumulation_steps={accumulation_steps} "
+            f"(remainder={remainder}); adjust batch/accumulation or set "
             f"max_steps <= {complete_steps}"
         )
 
@@ -108,5 +108,6 @@ def validate_fixed_accumulation_plan(
 __all__ = [
     "resolve_online_total_steps",
     "resolve_total_steps",
+    "samples_per_epoch",
     "validate_fixed_accumulation_plan",
 ]
