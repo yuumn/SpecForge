@@ -124,7 +124,7 @@ training:
   log_interval: 10
   save_interval: 500
   save_each_epoch: true
-  max_checkpoints: 3  # 对齐 DeepSpec 可恢复训练的 checkpoint 数量。
+  max_checkpoints: 10000
   dist_timeout: 30
 
 tracking:
