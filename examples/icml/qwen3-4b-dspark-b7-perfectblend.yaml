@@ -1,0 +1,98 @@
+# 训练参数来自 DeepSpec/config/dspark/dspark_qwen3_4b.py。
+model:
+  target_model_path: /home/yeh/workspace/icml/models/Qwen/Qwen3-4B
+  target_backend: sglang
+  torch_dtype: bfloat16
+  embedding_key: model.embed_tokens.weight
+  lm_head_key: model.embed_tokens.weight  # Qwen3-4B 的输出层与词嵌入共享权重。
+  sglang_max_running_requests: 8
+  sglang_max_prefill_tokens: 4096
+
+# DSpark 每块预测 7 个 token。5 层草稿网络读取目标层 [1, 9, 17, 25, 33]，
+# 使用 rank 256 的 vanilla Markov 头，置信度头也接收 Markov 特征。
+draft: /home/yeh/workspace/icml/SpecForge/specforge/config/draft/presets/qwen3-4b-dspark.yaml
+
+data:
+  train_data_path: /home/yeh/workspace/icml/DeepSpec/train_datasets/qwen3_4b/perfectblend_train_regen.jsonl
+  chat_template: qwen
+  max_length: 4096
+  minimum_loss_tokens: 14
+  build_dataset_num_proc: 4
+  dataloader_num_workers: 4
+  cache_dir: /home/yeh/workspace/icml/SpecForge/cache/icml/qwen3-4b-perfectblend-qwen-4096
+
+training:
+  objective: dspark
+  objective_options:
+    num_anchors: 512
+  loss:
+    terms:
+      token:
+        kind: ce_l1
+        options:
+          ce_weight: 0.1
+          l1_weight: 0.9
+      confidence:
+        kind: bce
+        coefficient: 1.0
+    execution:
+      chunk_size: 32
+  # DeepSpec 的 dflash 分支对三项损失都按 exp(-位置 / 4) 加权，位置从 0 开始。
+  weighting:
+    kind: exponential
+    gamma: 4.0
+  # SpecForge 的编译范围是 FlexAttention 内核，DeepSpec 的 torch_compile 覆盖整个草稿模型。
+  attention_backend: flex_attention
+  fsdp_sharding: NO_SHARD
+  batch_size: 1
+  accumulation_steps: 128  # 4 个训练 rank × 每卡 1 条 × 128 次累积 = 512 条样本。
+  num_epochs: 10
+  learning_rate: 0.0006
+  weight_decay: 0.0
+  warmup_ratio: 0.04
+  max_grad_norm: 1.0
+  seed: 42
+  log_interval: 10
+  save_interval: 500
+  save_each_epoch: true
+  max_checkpoints: 10000
+  dist_timeout: 30
+
+tracking:
+  report_to: wandb
+  wandb_project: specforge-qwen3-4b-dspark
+  wandb_name: qwen3-4b-dspark-b7-perfectblend
+
+run_id: qwen3-4b-dspark-b7-perfectblend
+output_dir: /home/yeh/workspace/icml/checkpoints/SpecForge_checkpoints/qwen3-4b-dspark-b7-perfectblend
+
+runtime:
+  producer_lease: 4
+  producer_concurrency: 2
+  in_flight_high_watermark: 544
+  in_flight_low_watermark: 512
+
+deployment:
+  mode: disaggregated
+  trainer:
+    nnodes: 1
+    nproc_per_node: 4
+  disaggregated:
+    backend: mooncake
+    server_capture: plugin
+    control_dir: /home/yeh/workspace/icml/SpecForge/outputs/icml/qwen3-4b-dspark-b7-perfectblend/control
+    managed_local:
+      trainer_cuda_visible_devices: ["4", "5", "6", "7"]
+      mooncake:
+        protocol: tcp
+        global_segment_size_bytes: 51539607552
+        local_buffer_size_bytes: 1073741824
+      capture_servers:
+        - port: 30000
+          cuda_visible_devices: ["2"]
+          tp_size: 1
+          mem_fraction_static: 0.55
+        - port: 30001
+          cuda_visible_devices: ["3"]
+          tp_size: 1
+          mem_fraction_static: 0.55
