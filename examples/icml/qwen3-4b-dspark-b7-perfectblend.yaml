@@ -69,8 +69,8 @@ output_dir: /home/yeh/workspace/icml/checkpoints/SpecForge_checkpoints/qwen3-4b-
 runtime:
   producer_lease: 4
   producer_concurrency: 2
-  in_flight_high_watermark: 544
-  in_flight_low_watermark: 512
+  in_flight_high_watermark: 2560
+  in_flight_low_watermark: 2304
 
 deployment:
   mode: disaggregated
