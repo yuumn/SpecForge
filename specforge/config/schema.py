@@ -855,6 +855,8 @@ class DisaggregatedDeploymentConfig(StrictConfigModel):
     #: Attempt-scoped shared directory. The launcher derives refs, manifest,
     #: and lifecycle markers beneath it.
     control_dir: str
+    # Rebuild an online attempt from a checkpoint and its original rank inboxes.
+    replay_from_control_dir: Optional[str] = Field(default=None, min_length=1)
     #: Optional node-local root for the online consumer SQLite/WAL. When
     #: omitted, the historical control_dir-derived path remains in use.
     consumer_state_dir: Optional[str] = None
@@ -1219,6 +1221,11 @@ class Config(StrictConfigModel):
     def resume_path(self) -> Optional[str]:
         return self.resume or self.training.resume_from
 
+    @property
+    def replay_from_control_dir(self) -> Optional[str]:
+        deployment = self.deployment.disaggregated
+        return deployment.replay_from_control_dir if deployment is not None else None
+
     @model_validator(mode="after")
     def _validate_run_structure(self):
         """Validate topology and cross-field shape without resolving algorithms."""
@@ -1358,6 +1365,24 @@ class Config(StrictConfigModel):
                 "multi-node online consumers require an explicit node-local "
                 "deployment.disaggregated.consumer_state_dir for SQLite/WAL"
             )
+        if self.replay_from_control_dir:
+            if (
+                not self.resume_path
+                or mode != "online"
+                or deployment != "disaggregated"
+            ):
+                raise ValueError(
+                    "replay_from_control_dir requires an online disaggregated resume"
+                )
+            if os.path.realpath(self.replay_from_control_dir) in {
+                os.path.realpath(self.deployment.disaggregated.control_dir),
+                os.path.realpath(
+                    consumer_state_dir or self.deployment.disaggregated.control_dir
+                ),
+            }:
+                raise ValueError(
+                    "replay requires a fresh control and consumer state directory"
+                )
         if managed_local is not None:
             if mode != "online":
                 raise ValueError("managed_local supports online capture only")
@@ -1367,8 +1392,10 @@ class Config(StrictConfigModel):
                 raise ValueError(
                     "managed_local requires the persisted training role to be auto"
                 )
-            if self.resume_path is not None:
-                raise ValueError("managed_local does not support resume")
+            if self.resume_path is not None and not self.replay_from_control_dir:
+                raise ValueError(
+                    "managed_local does not support resume without replay_from_control_dir"
+                )
             mooncake = managed_local.mooncake
             if mooncake.protocol == "nvlink":
                 arenas = mooncake.arena_bytes * len(managed_local.capture_servers)
@@ -1444,7 +1471,11 @@ class Config(StrictConfigModel):
                     field_name=f"managed_local.capture_servers[{index}].extra_args",
                     reserved=reserved,
                 )
-        if self.training.role == "producer" and self.resume_path is not None:
+        if (
+            self.training.role == "producer"
+            and self.resume_path is not None
+            and not self.replay_from_control_dir
+        ):
             raise ValueError("training.resume_from is valid only for a trainer role")
         if self.training.attention_backend == "usp":
             if mode != "offline":

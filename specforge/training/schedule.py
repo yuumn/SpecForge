@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import random
 from typing import Optional
+
+
+def shuffled_prompt_indices(count: int, epoch: int, seed: int) -> list[int]:
+    indices = list(range(count))
+    random.Random(int(seed) + int(epoch)).shuffle(indices)
+    return indices
 
 
 def samples_per_epoch(num_samples: int, global_batch_size: int) -> int:
@@ -109,5 +116,6 @@ __all__ = [
     "resolve_online_total_steps",
     "resolve_total_steps",
     "samples_per_epoch",
+    "shuffled_prompt_indices",
     "validate_fixed_accumulation_plan",
 ]

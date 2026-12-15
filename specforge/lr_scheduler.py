@@ -168,6 +168,23 @@ class CosineAnnealingWarmupLR(_LRScheduler):
         }
 
     def load_state_dict(self, state_dict):
+        if "after_scheduler_dict" in state_dict:
+            if state_dict.get("after_scheduler_type") != "CosineAnnealingLR":
+                raise ValueError("expected a nested CosineAnnealingLR checkpoint")
+            decay = state_dict["after_scheduler_dict"]
+            warmup = int(state_dict["warmup_epochs"])
+            last_epoch = int(state_dict["last_epoch"])
+            # The original wrapper stopped its clock at the warmup boundary.
+            # A later wrapper stored total_steps and advanced only its own clock.
+            if "total_steps" not in state_dict and state_dict["finished"]:
+                last_epoch = warmup + int(decay["last_epoch"])
+            state_dict = {
+                **state_dict,
+                "last_epoch": last_epoch,
+                "total_steps": warmup + int(decay["T_max"]),
+                "warmup_steps": warmup,
+                "eta_min": decay["eta_min"],
+            }
         self.last_epoch = int(state_dict["last_epoch"])
         self.base_lrs = list(state_dict["base_lrs"])
         self._last_lr = list(state_dict["_last_lr"])

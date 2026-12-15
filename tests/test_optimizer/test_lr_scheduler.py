@@ -142,6 +142,31 @@ class TestLearningRateScheduler(unittest.TestCase):
                         actual.append(restored_optimizer.param_groups[0]["lr"])
                     self.assertEqual(actual, expected)
 
+    def test_resume_from_nested_cosine_warmup_checkpoint(self):
+        for warmup, save_after in ((3, 1), (3, 3), (3, 5), (0, 2)):
+            with self.subTest(warmup=warmup, save_after=save_after):
+                optimizer = torch.optim.SGD([torch.ones(())], lr=0.6)
+                decay = torch.optim.lr_scheduler.CosineAnnealingLR(
+                    optimizer, T_max=8 - warmup, eta_min=0.1
+                )
+                legacy = _WarmupScheduler(optimizer, warmup, decay)
+                for _ in range(save_after):
+                    optimizer.step()
+                    legacy.step()
+                target = torch.optim.SGD([torch.ones(())], lr=0.6)
+                resumed = CosineAnnealingWarmupLR(target, total_steps=8)
+                resumed.load_state_dict(legacy.state_dict())
+                self.assertEqual(resumed.last_epoch, save_after)
+                self.assertEqual(target.param_groups[0]["lr"], legacy.get_last_lr()[0])
+                for _ in range(save_after, 8):
+                    optimizer.step()
+                    legacy.step()
+                    target.step()
+                    resumed.step()
+                    self.assertAlmostEqual(
+                        resumed.get_last_lr()[0], legacy.get_last_lr()[0]
+                    )
+
     def test_general_after_scheduler_advances_without_warnings(self):
         for warmup_epochs in (0, 2):
             with self.subTest(warmup_epochs=warmup_epochs):

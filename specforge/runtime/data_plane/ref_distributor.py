@@ -116,6 +116,7 @@ class RefDistributor:
         prompts_per_epoch: Optional[int] = None,
         skip_ids: Optional[Iterable[str]] = None,
         requeued_ids: Optional[Iterable[str]] = None,
+        replayed_samples: int = 0,
         worker_id: str = "ref-distributor",
         poll_s: float = 0.05,
         idle_timeout_s: Optional[float] = None,
@@ -170,8 +171,16 @@ class RefDistributor:
         if prompts_per_epoch is not None and prompts_per_epoch < 1:
             raise ValueError("prompts_per_epoch must be positive")
         self._prompts_per_epoch = prompts_per_epoch
+        self._replayed_samples = replayed_samples
         self._next_epoch = 0
         self._epoch_counts: Counter[int] = Counter()
+        if replayed_samples:
+            if not prompts_per_epoch or replayed_samples % self.dispatch_quantum:
+                raise ValueError(
+                    "replayed samples must describe complete online optimizer windows"
+                )
+            self._next_epoch, in_epoch = divmod(replayed_samples, prompts_per_epoch)
+            self._epoch_counts[self._next_epoch] = in_epoch
         # Inboxes are EPHEMERAL (the ledger is the durable state): recreate them
         # fresh so a restarted run cannot replay a previous attempt's dispatch.
         # Rank 0 broadcasts setup success before any rank opens a reader.
@@ -442,7 +451,10 @@ class RefDistributor:
                 # Capture publishes complete epochs in order. Release the last
                 # single window immediately, before sorting refs across windows.
                 next_step_end = (
-                    len(self._skip) + self.stats["dispatched"] + self.dispatch_quantum
+                    self._replayed_samples
+                    + len(self._skip)
+                    + self.stats["dispatched"]
+                    + self.dispatch_quantum
                 )
                 size = self._prompts_per_epoch
                 if (

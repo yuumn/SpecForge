@@ -105,6 +105,7 @@ class Trainer:
         if runtime.name not in RUNTIMES:
             raise ValueError(f"unknown training runtime {runtime.name!r}")
         ref_source = dict(ref_source)
+        online_attempt_id = ref_source.pop("online_attempt_id", None)
         data_prepositioned = bool(ref_source.pop("prepositioned", False))
         defer_queue_ack = bool(ref_source.pop("defer_ack_until_durable", False))
         if data_prepositioned and "queue" not in ref_source:
@@ -630,6 +631,10 @@ class Trainer:
                         )
                     ack_ids(ids)
 
+        # Attempt identity is provenance for the new checkpoint, not a setting
+        # that must equal the previous attempt when rebuilding its data stream.
+        if online_attempt_id:
+            persisted_contract["online_attempt_id"] = online_attempt_id
         controller_obj = TrainerController(
             runner,
             strategy_name=algorithm_name,

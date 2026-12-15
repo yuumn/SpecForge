@@ -434,6 +434,8 @@ class SGLangServerCaptureAdapter:
                 ),
             },
         )
+        if "prompt_index" in task.metadata:
+            ref.metadata["prompt_index"] = task.metadata["prompt_index"]
         if "arena" in result:
             # Arena objects stay on the capture server; currently only online
             # NVLink capture uses the arena.

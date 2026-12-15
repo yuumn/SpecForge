@@ -32,6 +32,7 @@ from specforge.runtime.data_plane import (
     drain_feature_store_removals,
 )
 from specforge.training.contracts import EVAL_PADDING_METADATA_KEY
+from specforge.training.schedule import shuffled_prompt_indices
 
 if TYPE_CHECKING:
     from specforge.distributed import Topology
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
         SchedulerSpec,
         TrainingRuntime,
     )
+    from specforge.training.online_replay import ReplayPrefix
 
 logger = logging.getLogger(__name__)
 
@@ -430,7 +432,7 @@ def _resolve_metadata_store(
     return None
 
 
-def _checkpoint_global_step(resume_from: str) -> int:
+def _checkpoint_global_step(resume_from: str, *, mmap: bool = False) -> int:
     """Read the shared checkpoint step without requiring a rank-state file.
 
     Accepts every ``resume_from`` form the trainer does, the run root included.
@@ -442,7 +444,7 @@ def _checkpoint_global_step(resume_from: str) -> int:
     from specforge.training.checkpoint import STATE_FILE, CheckpointManager
 
     path = os.path.join(CheckpointManager.resolve_resume_dir(resume_from), STATE_FILE)
-    state = torch.load(path, map_location="cpu", weights_only=False)
+    state = torch.load(path, map_location="cpu", weights_only=False, mmap=mmap)
     return int(state.get("global_step", 0) or 0)
 
 
@@ -515,26 +517,21 @@ def _epoch_online_prompts(
 
 def _epoch_prompt_indices(prompts, epoch: int, *, seed: int = 0):
     """Return the legacy deterministic shuffle without materializing payloads."""
-    import random
-
-    indices = list(range(len(prompts)))
-    random.Random(int(seed) + int(epoch)).shuffle(indices)
-    return indices
+    return shuffled_prompt_indices(len(prompts), epoch, seed)
 
 
 def _epoch_online_prompt(prompt, index: int, epoch: int, prompt_epochs: int):
-    """Apply epoch identity while preserving the single-epoch prompt shape."""
-    if prompt_epochs == 1:
-        return prompt
-
+    """Keep single-pass task IDs and record a replayable source row."""
     item = dict(prompt)
     metadata = dict(prompt.get("metadata") or {})
+    metadata["prompt_index"] = index
+    item["metadata"] = metadata
+    if prompt_epochs == 1:
+        return item
     if "task_id" in prompt:
         metadata.setdefault("base_task_id", str(prompt["task_id"]))
-    metadata["prompt_index"] = index
     metadata["epoch"] = epoch
     metadata["prompt_epochs"] = prompt_epochs
-    item["metadata"] = metadata
     # The online feature store is consume-once and commit dedups by
     # sample_id, so every epoch pass must mint distinct task/sample ids.
     item["task_id"] = f"epoch{epoch:04d}-prompt{index:012d}"
@@ -549,10 +546,13 @@ def _iter_epoch_online_prompt_batches(
     prompts_per_epoch: int,
     seed: int = 0,
     batch_size: int = 4096,
+    consumed_indices: Optional[set[int]] = None,
 ):
     """Yield a shuffled epoch while bounding expanded token-list residency."""
     indices = _epoch_prompt_indices(prompts, epoch, seed=seed)
     del indices[prompts_per_epoch:]
+    if consumed_indices:
+        indices = [index for index in indices if index not in consumed_indices]
     for start in range(0, len(indices), batch_size):
         yield [
             _epoch_online_prompt(prompts[index], index, epoch, prompt_epochs)
@@ -949,6 +949,7 @@ def build_disagg_online_producer(
     prompt_seed: int = 0,
     prompt_ingest_batch_size: int = 4096,
     global_batch_size: Optional[int] = None,
+    replay_prefix: Optional[ReplayPrefix] = None,
 ):
     """Producer side of an ONLINE disaggregated run (rollout pool).
 
@@ -1230,7 +1231,15 @@ def build_disagg_online_producer(
         # prompt_ingest_batch_size (the residency bound) is.
         feed_size = min(prompt_ingest_batch_size, refill_threshold)
         chunks_per_epoch = -(-prompts_per_epoch // feed_size)
-        total_chunks = prompt_epochs * chunks_per_epoch
+        replayed = replay_prefix.step * global_batch_size if replay_prefix else 0
+        first_epoch, already_consumed = (
+            divmod(replayed, prompts_per_epoch) if replayed else (0, 0)
+        )
+        first_remaining = prompts_per_epoch - already_consumed
+        first_chunks = -(-first_remaining // feed_size)
+        total_chunks = (
+            first_chunks + (prompt_epochs - first_epoch - 1) * chunks_per_epoch
+        )
         round_budget = max_rounds * max(
             1, prompt_epochs * -(-prompts_per_epoch // prompt_ingest_batch_size)
         )
@@ -1494,6 +1503,7 @@ def build_disagg_online_producer(
         last_ingest_log = {"t": None}
 
         def ingest_prompt_batch(epoch: int, batch_index: int, epoch_prompts) -> None:
+            epoch_chunks = first_chunks if epoch == first_epoch else chunks_per_epoch
             phase = time.perf_counter()
             task_ids = controller.ingest_prompts(epoch_prompts)
             status = controller.status()
@@ -1507,14 +1517,14 @@ def build_disagg_online_producer(
                 producer_timing(
                     "controller.ingest_prompts done "
                     f"epoch={epoch + 1}/{prompt_epochs} "
-                    f"batch={batch_index + 1}/{chunks_per_epoch} "
+                    f"batch={batch_index + 1}/{epoch_chunks} "
                     f"tasks={len(task_ids)} "
                     f"pending={status['prompts_pending']} "
                     f"leased={status['prompts_leased']} "
                     f"elapsed={elapsed(phase)}"
                 )
                 last_ingest_log["t"] = now
-            if batch_index + 1 == chunks_per_epoch:
+            if batch_index + 1 == epoch_chunks:
                 producer_timing(
                     "epoch ingested "
                     f"epoch={epoch + 1}/{prompt_epochs} "
@@ -1527,7 +1537,7 @@ def build_disagg_online_producer(
 
         def iter_plan_chunks():
             """Yield the whole multi-epoch prompt plan in FIFO chunk order."""
-            for epoch in range(prompt_epochs):
+            for epoch in range(first_epoch, prompt_epochs):
                 epoch_batches = _iter_epoch_online_prompt_batches(
                     prompts,
                     epoch,
@@ -1535,12 +1545,20 @@ def build_disagg_online_producer(
                     prompts_per_epoch=prompts_per_epoch,
                     seed=prompt_seed,
                     batch_size=feed_size,
+                    consumed_indices=(
+                        replay_prefix.indices
+                        if replay_prefix and epoch == first_epoch
+                        else None
+                    ),
                 )
                 for batch_index, prompt_batch in enumerate(epoch_batches):
                     yield epoch, batch_index, prompt_batch
 
         plan_chunks = iter_plan_chunks()
         feed = {"ingested": 0, "exhausted": total_chunks == 0, "stopped": False}
+
+        next_epoch_chunk = first_chunks
+        next_epoch_samples = first_remaining
 
         def feed_pool() -> None:
             """Ingest plan chunks until the pending pool reaches the threshold.
@@ -1549,6 +1567,7 @@ def build_disagg_online_producer(
             chunks and epochs. Workers keep leasing from the pool meanwhile;
             the controller lock is held only for the final append.
             """
+            nonlocal next_epoch_chunk, next_epoch_samples
             while (
                 not feed["exhausted"]
                 and not abort.is_set()
@@ -1559,17 +1578,18 @@ def build_disagg_online_producer(
                     return
                 if (
                     global_batch_size is not None
-                    and feed["ingested"] % chunks_per_epoch == 0
+                    and feed["ingested"] == next_epoch_chunk
                 ):
                     # Capture completions and retries may be out of lease order.
                     # Wait for publication, not consumption, before the next epoch.
-                    completed_epochs = feed["ingested"] // chunks_per_epoch
-                    if state["produced"] < completed_epochs * prompts_per_epoch:
+                    if state["produced"] < next_epoch_samples:
                         if controller.status()["prompts_failed"]:
                             # Close ingestion so active workers drain and the
                             # existing terminal-failure path reports the loss.
                             feed["exhausted"] = True
                         return
+                    next_epoch_chunk += chunks_per_epoch
+                    next_epoch_samples += prompts_per_epoch
                 chunk = next(plan_chunks, None)
                 if chunk is not None:
                     ingest_prompt_batch(*chunk)
@@ -1732,6 +1752,9 @@ def build_disagg_online_consumer(
     async_ack: Optional[bool] = None,
     consumer_dispatch: str = "cost_balanced",
     dispatch_num_anchors: int = 512,
+    replay_step: Optional[int] = None,
+    attempt_id: Optional[str] = None,
+    inherited_replay_step: int = 0,
 ):
     """Consumer (trainer) side of an ONLINE disaggregated run.
 
@@ -1744,7 +1767,9 @@ def build_disagg_online_consumer(
     ``resume_from`` is consumer-only. Rank 0 reconciles the retained SQLite
     ledger, skips optimizer-durable refs, requeues the unacked tail, and requires
     the durable marker to match the checkpoint step. The producer and original
-    data plane must still be available; this does not restart a producer.
+    data plane must still be available for that retained-ledger mode.
+    With replay_step the producer has rebuilt the suffix from rank inbox records;
+    the trainer restores the same optimizer boundary against a fresh ledger.
 
     ``async_ack`` (default: ``DISAGG_ASYNC_ACK``, on unless ``0``) runs each
     optimizer boundary's durable ack on a background thread over a dedicated
@@ -1762,7 +1787,10 @@ def build_disagg_online_consumer(
         InboxChannel,
         RefDistributor,
     )
-    from specforge.runtime.data_plane.streaming_ref_channel import StreamingRefQueue
+    from specforge.runtime.data_plane.streaming_ref_channel import (
+        StreamingRefQueue,
+        atomic_write_text,
+    )
 
     algorithm.providers.server_streaming_for(modality)
     world = topology.world_size
@@ -1836,7 +1864,14 @@ def build_disagg_online_consumer(
             skip_ids = None
             requeued_ids = None
             committed = store.committed_count()
-            if resume_from is None:
+            if resume_from is None or replay_step is not None:
+                if replay_step is not None and (
+                    not resume_from
+                    or _checkpoint_global_step(resume_from, mmap=True) != replay_step
+                ):
+                    raise ValueError(
+                        "producer replay position differs from consumer checkpoint"
+                    )
                 if committed > 0:
                     raise ValueError(
                         f"metadata store already holds {committed} committed "
@@ -1877,8 +1912,14 @@ def build_disagg_online_consumer(
                         "the retained ack set and restored weights do not describe "
                         "the same optimizer boundary"
                     )
+                # A retained restart replaces the per-rank inboxes below. Mark
+                # their new origin before removing any historical dispatch rows.
+                atomic_write_text(
+                    os.path.join(inbox_dir, "replay_start_step"), str(checkpoint_step)
+                )
                 skip_ids = set(reconciled["released"])
                 requeued_ids = set(reconciled["requeued"])
+            base_step = replay_step if replay_step is not None else inherited_replay_step
             distributor = RefDistributor(
                 channel,
                 controller,
@@ -1894,6 +1935,7 @@ def build_disagg_online_consumer(
                 block_size=_resolve_dispatch_block_size(draft_model),
                 skip_ids=skip_ids,
                 requeued_ids=requeued_ids,
+                replayed_samples=base_step * dp_size * batch_size * accumulation_steps,
                 idle_timeout_s=idle_timeout_s,
             )
             inbox_server_url = os.environ.get("DISAGG_INBOX_SERVER_URL")
@@ -1912,7 +1954,7 @@ def build_disagg_online_consumer(
                 consumer_dispatch_quantum(
                     consumer_dispatch, dp_size * batch_size * accumulation_steps
                 ),
-                allow_existing=resume_from is not None,
+                allow_existing=resume_from is not None and replay_step is None,
             )
         except BaseException as exc:
             setup_exc = exc
@@ -2061,6 +2103,7 @@ def build_disagg_online_consumer(
                 "queue": queue,
                 "prepositioned": resume_from is not None,
                 "defer_ack_until_durable": True,
+                "online_attempt_id": attempt_id,
             },
             model=draft_model,
             optimizer_factory=optimizer_factory,
@@ -2099,6 +2142,11 @@ def build_disagg_online_consumer(
         #: Rank 0's lifecycle-owned RefDistributor handle (None elsewhere), exposed
         #: for runtime observability. ``Trainer.fit()`` always stops it.
         trainer.ref_distributor = distributor
+        if replay_step is not None and dp_rank == 0:
+            print(
+                f"Restored trainer at global_step={trainer.global_step} from {resume_from}",
+                flush=True,
+            )
         if distributor is not None:
             distributor.start()
         return trainer

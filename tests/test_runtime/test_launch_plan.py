@@ -1382,6 +1382,46 @@ class LaunchPlanTest(unittest.TestCase):
                 self.assertEqual(child_env["SPECFORGE_SPEC_CAPTURE"], expected)
                 self.assertEqual(os.environ["SPECFORGE_SPEC_CAPTURE"], inherited)
 
+    def test_managed_replay_launches_both_roles_against_a_fresh_control_dir(self):
+        from specforge.cli import _config_for_role
+
+        raw = _managed_raw()
+        raw["resume"] = "/checkpoints/run-step500"
+        raw["deployment"]["disaggregated"]["replay_from_control_dir"] = "/old/control"
+        plan = _build_managed(raw)
+        self.assertEqual(
+            {command.label for command in plan.commands}, {"producer", "consumer"}
+        )
+        for role in ("producer", "consumer"):
+            child = _config_for_role(Config.model_validate(raw), role)
+            self.assertEqual(child.resume_path, raw["resume"])
+            self.assertEqual(child.replay_from_control_dir, "/old/control")
+        raw["deployment"]["disaggregated"]["control_dir"] = "/old/control"
+        with self.assertRaisesRegex(ValueError, "fresh control"):
+            Config.model_validate(raw)
+
+    def test_separate_metadata_preserves_capture_and_readiness(self):
+        raw = _managed_raw(protocol="tcp")
+        default = _build_managed(raw)
+        with mock.patch(
+            "specforge.training.capture_contract.resolve_server_capture_contract",
+            return_value=CAPTURE_CONTRACT,
+        ):
+            separate = build_launch_plan(
+                Config.model_validate(raw),
+                config_path="run.yaml",
+                env={"SPECFORGE_SEPARATE_METADATA": "1"},
+            )
+        master, metadata = separate.services[:2]
+        self.assertIn("--enable_http_metadata_server=true", default.services[0].command.argv)
+        self.assertIn("--enable_http_metadata_server=false", master.command.argv)
+        self.assertEqual(metadata.command.argv[0], "mooncake_http_metadata_server")
+        self.assertEqual(metadata.phase, master.phase)
+        self.assertEqual(metadata.readiness, master.readiness)
+        self.assertIn("35880", metadata.command.argv)
+        self.assertEqual(separate.managed_ports, default.managed_ports)
+        self.assertEqual(separate.services[2:], default.services[1:])
+
     def test_managed_local_plan_owns_mooncake_and_multiple_capture_servers(self):
         servers = [
             {

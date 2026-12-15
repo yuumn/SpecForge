@@ -225,6 +225,19 @@ def train(
     """
     overrides = list(overrides)
     cfg = load_config(config_path, overrides)
+    if cfg.replay_from_control_dir:
+        # Freeze a mutable "latest" alias once for the supervisor and all children.
+        from specforge.training.checkpoint import CheckpointManager
+
+        checkpoint = os.path.realpath(
+            CheckpointManager.resolve_resume_dir(cfg.resume_path)
+        )
+        if cfg.resume and cfg.resume != checkpoint:
+            cfg.resume = checkpoint
+            overrides.append(f"resume={checkpoint}")
+        if cfg.training.resume_from and cfg.training.resume_from != checkpoint:
+            cfg.training.resume_from = checkpoint
+            overrides.append(f"training.resume_from={checkpoint}")
     from specforge.application import bind_run, resolve_run
     from specforge.launch_plan import build_launch_plan, run_commands
     from specforge.training.model_loading import training_target_config

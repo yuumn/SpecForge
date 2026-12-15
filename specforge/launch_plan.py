@@ -268,7 +268,7 @@ def _resolve_role(
         legacy_role = cfg.training.role
         if disaggregated and legacy_role in ("producer", "consumer"):
             requested = legacy_role
-        elif disaggregated and cfg.resume_path:
+        elif disaggregated and cfg.resume_path and not cfg.replay_from_control_dir:
             requested = "consumer"
         else:
             requested = "both" if disaggregated else "all"
@@ -277,7 +277,7 @@ def _resolve_role(
         raise ValueError("disaggregated training does not support --role all")
     if not disaggregated and requested != "all":
         raise ValueError("--role producer/consumer/both requires disaggregated mode")
-    if requested == "both" and cfg.resume_path:
+    if requested == "both" and cfg.resume_path and not cfg.replay_from_control_dir:
         raise ValueError(
             "--role both cannot resume a disaggregated producer; use --role consumer"
         )
@@ -660,6 +660,7 @@ def _managed_local_services(
     contract,
     shared_env: Mapping[str, str],
     server_capture: Optional[str],
+    separate_metadata: bool = False,
 ) -> tuple[ServiceSpec, ...]:
     """The owned Mooncake master and capture servers.
 
@@ -700,7 +701,7 @@ def _managed_local_services(
             "mooncake",
             (
                 "mooncake_master",
-                "--enable_http_metadata_server=true",
+                f"--enable_http_metadata_server={str(not separate_metadata).lower()}",
                 "--http_metadata_server_host=127.0.0.1",
                 f"--rpc_port={mooncake.rpc_port}",
                 f"--http_metadata_server_port={mooncake.metadata_port}",
@@ -827,7 +828,26 @@ def _managed_local_services(
                 phase=1,
             )
         )
-    return (mooncake_service, *capture_services)
+    if not separate_metadata:
+        return (mooncake_service, *capture_services)
+    # aiohttp answers Expect: 100-continue for large registration updates.
+    # Both phase-zero processes start before their joint readiness check.
+    metadata_service = ServiceSpec(
+        command=CommandSpec(
+            "mooncake-metadata",
+            (
+                "mooncake_http_metadata_server",
+                "--host", "127.0.0.1",
+                "--port", str(mooncake.metadata_port),
+                "--log-level", "WARNING",
+            ),
+            mooncake_service.command.env,
+        ),
+        readiness=mooncake_service.readiness,
+        log_path=str(log_dir / "mooncake-metadata.log"),
+        phase=0,
+    )
+    return (mooncake_service, metadata_service, *capture_services)
 
 
 def _trainer_preflight_checks(
@@ -933,7 +953,7 @@ def _validate_consumer_database(
     if not database:
         raise ValueError("online disaggregated consumer requires a metadata database")
     state_owner = int(base_env["RANK"]) == 0 if distributed else node_rank in (None, 0)
-    if cfg.resume_path:
+    if cfg.resume_path and not cfg.replay_from_control_dir:
         if state_owner and not os.path.exists(database):
             raise ValueError(
                 f"consumer resume requires the retained metadata database: {database}"
@@ -1231,6 +1251,7 @@ def build_launch_plan(
                 contract=contract,
                 shared_env=managed_environment,
                 server_capture=None if server_capture == "auto" else server_capture,
+                separate_metadata=base_env.get("SPECFORGE_SEPARATE_METADATA") == "1",
             ),
             managed_root=deployment.control_dir,
             managed_ports=(
@@ -1514,6 +1535,9 @@ def _managed_preflight(plan: LaunchPlan) -> None:
         raise ValueError(
             f"managed_local requires a fresh control_dir: {plan.managed_root}"
         )
+    if any(s.command.label == "mooncake-metadata" for s in plan.services):
+        if shutil.which("mooncake_http_metadata_server") is None:
+            raise RuntimeError("mooncake_http_metadata_server missing from PATH")
     if shutil.which("mooncake_master") is None:
         raise RuntimeError("managed_local requires mooncake_master on PATH")
     try:

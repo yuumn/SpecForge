@@ -738,6 +738,42 @@ class TestMultiServerProducer(unittest.TestCase):
             },
         )
 
+    def test_replay_skips_consumed_ids_and_finishes_partial_and_later_epochs(self):
+        from specforge.training.online_replay import ReplayPrefix
+
+        prompts = _prompts(13)
+        backend = _FakeMooncakeStore()
+        store = MooncakeFeatureStore(store=backend, store_id="run0")
+        channel = StreamingRefChannel(os.path.join(self._workdir(), "refs.jsonl"))
+        # 12 retained per epoch, 4 per optimizer step. Start after step 4,
+        # with four nonconsecutive prompt identities consumed in epoch 1.
+        plans = [_epoch_online_prompts(prompts, e, 3, seed=42)[:12] for e in range(3)]
+        consumed = {p["metadata"]["prompt_index"] for p in plans[1][1:8:2]}
+        _, drive = _build(
+            [_adapter(store, _StubCaptureServer(backend))],
+            prompts,
+            store,
+            channel,
+            prompt_epochs=3,
+            prompt_seed=42,
+            prompt_ingest_batch_size=3,
+            global_batch_size=4,
+            replay_prefix=ReplayPrefix(4, consumed),
+            lease=2,
+        )
+        self.assertEqual(drive(), 20)
+        self.assertEqual(
+            set(_published_sample_ids(channel.path)),
+            {
+                f"run0:{p['task_id']}"
+                for p in plans[1] + plans[2]
+                if p["metadata"]["epoch"] == 2
+                or p["metadata"]["prompt_index"] not in consumed
+            },
+        )
+        epochs = [r.source_task_id[:9] for r in _published_refs(channel.path)]
+        self.assertEqual(epochs, sorted(epochs))
+
     def test_prompt_epoch_order_is_seeded_and_reconstruction_stable(self):
         prompts = _prompts(12)
 

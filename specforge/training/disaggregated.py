@@ -728,11 +728,35 @@ def _build_online(
                     f"no prompts satisfy {algorithm.name} training eligibility"
                 )
             schedule = _online_schedule_payload(cfg, num_prompts=len(prompts))
-            if cfg.training.total_steps is None and cfg.training.max_steps is None:
-                _write_control(
-                    channel_path + _ONLINE_SCHEDULE_SUFFIX,
-                    json.dumps(schedule, sort_keys=True),
+            from specforge.training.online_replay import (
+                prompt_source_identity,
+                read_replay_prefix,
+            )
+
+            schedule["prompt_source"] = prompt_source_identity(cfg)
+            replay_prefix = None
+            if cfg.replay_from_control_dir:
+                replay_prefix = read_replay_prefix(
+                    cfg.replay_from_control_dir,
+                    cfg.resume_path,
+                    schedule=schedule,
+                    run_id=cfg.run_id,
+                    strategy=algorithm.name,
                 )
+                schedule["replay_prefix"] = replay_prefix.serialize()
+                print(
+                    f"Online replay from {cfg.resume_path}: restored data position at "
+                    f"step {replay_prefix.step}, skipping "
+                    f"{replay_prefix.step * schedule['global_batch_size']} consumed samples",
+                    flush=True,
+                )
+            database = _consumer_database_path(cfg)
+            if database:
+                schedule["consumer_database"] = os.path.abspath(database)
+            schedule["inbox_dir"] = os.path.abspath(
+                os.environ.get("DISAGG_INBOX_DIR") or channel_path + ".inboxes"
+            )
+            _write_control(channel_path + _ONLINE_SCHEDULE_SUFFIX, json.dumps(schedule))
             (
                 layers,
                 hidden_size,
@@ -782,6 +806,7 @@ def _build_online(
                 prompt_epochs=cfg.training.num_epochs,
                 prompt_seed=_online_prompt_seed(cfg),
                 global_batch_size=schedule["global_batch_size"],
+                replay_prefix=replay_prefix,
                 lease=cfg.runtime.producer_lease,
                 in_flight_high_watermark=in_flight_high_watermark,
                 in_flight_low_watermark=in_flight_low_watermark,
@@ -902,9 +927,24 @@ def _build_online(
 
         total_steps = cfg.training.total_steps
         prompts_per_epoch = None
-        if total_steps is None and cfg.training.max_steps is None:
+        replay_step = None
+        inherited_replay_step = 0
+        auto_schedule = total_steps is None and cfg.training.max_steps is None
+        if (
+            auto_schedule
+            or cfg.replay_from_control_dir
+            or (
+                cfg.resume_path
+                and os.path.isfile(channel_path + _ONLINE_SCHEDULE_SUFFIX)
+            )
+        ):
             schedule = _read_online_schedule(cfg, channel_path)
-            total_steps = schedule["total_steps"]
+            if auto_schedule:
+                total_steps = schedule["total_steps"]
+            if cfg.replay_from_control_dir:
+                replay_step = schedule["replay_prefix"]["step"]
+            elif cfg.resume_path:
+                inherited_replay_step = schedule.get("replay_prefix", {}).get("step", 0)
             prompts_per_epoch = schedule.get(
                 "prompts_per_epoch", schedule.get("num_prompts")
             )
@@ -943,6 +983,9 @@ def _build_online(
             async_ack=_consumer_async_ack(cfg),
             consumer_dispatch=cfg.runtime.consumer_dispatch,
             dispatch_num_anchors=cfg.training.objective_options.get("num_anchors", 512),
+            replay_step=replay_step,
+            inherited_replay_step=inherited_replay_step,
+            attempt_id=_read_control(channel_path + _PRODUCER_CLAIM_SUFFIX),
         )
 
         return TrainingRun(trainer=trainer, on_finally=store.close)
