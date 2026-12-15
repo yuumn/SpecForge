@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 import torch
@@ -400,6 +401,7 @@ class TrainerController:
         )
         self._pending_ack = []
         self._perf = perf = _PerfWindow()
+        suspend_request = Path(self.output_dir) / "SUSPEND_REQUEST"
         for window in self._windows(data):
             ctx = StepContext(
                 global_step=self.global_step,
@@ -514,13 +516,19 @@ class TrainerController:
             is_best = bool(
                 eval_metrics and self._checkpoint_manager().is_better(eval_metrics)
             )
-            if interval_hit or is_best or self._pending_epoch_checkpoint:
+            suspend = self._rank0_decision(self.rank == 0 and suspend_request.is_file())
+            if suspend or interval_hit or is_best or self._pending_epoch_checkpoint:
                 self.save_checkpoint(self.global_step)
             self._pending_epoch_checkpoint = False
             if is_best:
                 self._checkpoint_manager().update_best(self.global_step, eval_metrics)
             if progress is not None:
                 progress.update(1)
+            if suspend:
+                if self.rank == 0:
+                    suspend_request.unlink(missing_ok=True)
+                    logger.info("Suspended after saving step %d", self.global_step)
+                return self.global_step
             if self.max_steps is not None and self.global_step >= self.max_steps:
                 return self.global_step
         return self.global_step

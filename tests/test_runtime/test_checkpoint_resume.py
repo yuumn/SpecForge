@@ -12,6 +12,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import torch
@@ -243,6 +244,23 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
                 topology=Topology(),
             )
         return trainer, model, seen
+
+    def test_suspend_saves_current_step_and_resumes(self):
+        with tempfile.TemporaryDirectory() as out:
+            features = _write_feature_files(os.path.join(out, "features"), n=6)
+            trainer, _, _ = self._make_trainer(out, feat_dir=features, max_steps=3)
+            request = Path(out) / "SUSPEND_REQUEST"
+            request.touch()
+            self.assertEqual(trainer.fit(), 1)
+            self.assertFalse(request.exists())
+            resumed, _, _ = self._make_trainer(
+                out,
+                feat_dir=features,
+                max_steps=3,
+                resume_from=os.path.join(out, "rz-step1"),
+            )
+            self.assertEqual(resumed.global_step, 1)
+            self.assertEqual(resumed.fit(), 3)
 
     def test_resolved_loss_implementations_are_saved_and_restored(self):
         from specforge.algorithms.objectives.implementations.registry import (

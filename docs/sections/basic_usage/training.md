@@ -608,6 +608,10 @@ prerequisites, managed-local ownership, freshness rules, and both launch forms.
 even when `save_interval` is zero or the final step is not an interval boundary.
 The `<run_id>-latest` symlink resolves to the newest complete checkpoint.
 
+To save and exit at the next optimizer step boundary, run
+`touch <output_dir>/SUSPEND_REQUEST` with the run's configured `output_dir`.
+Rank 0 removes the file once all ranks have saved successfully.
+
 Offline colocated runs restore draft weights, optimizer/scheduler, epoch/step/data
 position, and per-rank RNG. Offline disaggregated consumers have the same
 checkpoint contract. For an offline colocated run, override
