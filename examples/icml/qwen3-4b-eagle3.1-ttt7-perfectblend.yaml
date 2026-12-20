@@ -112,8 +112,8 @@ output_dir: /home/yeh/workspace/icml/checkpoints/SpecForge_checkpoints/qwen3-4b-
 runtime:
   producer_lease: 4
   producer_concurrency: 2
-  in_flight_high_watermark: 544
-  in_flight_low_watermark: 512
+  in_flight_high_watermark: 2560
+  in_flight_low_watermark: 2304
 
 deployment:
   mode: disaggregated
@@ -125,13 +125,17 @@ deployment:
     server_capture: plugin
     control_dir: /home/yeh/workspace/icml/SpecForge/outputs/icml/qwen3-4b-eagle3.1-ttt7-perfectblend/control
     managed_local:
-      trainer_cuda_visible_devices: ["1", "2", "3", "5"]
+      trainer_cuda_visible_devices: ["4", "5", "6", "7"]
       mooncake:
         protocol: tcp
         global_segment_size_bytes: 51539607552
         local_buffer_size_bytes: 1073741824
       capture_servers:
         - port: 30000
-          cuda_visible_devices: ["0"]
+          cuda_visible_devices: ["2"]
+          tp_size: 1
+          mem_fraction_static: 0.55
+        - port: 30001
+          cuda_visible_devices: ["3"]
           tp_size: 1
           mem_fraction_static: 0.55

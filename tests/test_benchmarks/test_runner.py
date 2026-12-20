@@ -23,6 +23,7 @@ from specforge.benchmarks.config import BenchmarkConfig
 from specforge.benchmarks.report import (
     BenchmarkReport,
     RunRecord,
+    SpecDetails,
     TaskMetrics,
     format_summary,
 )
@@ -126,6 +127,36 @@ def _runner(task, client, concurrency=2, warmup=True):
 
 
 class TaskRunnerTest(unittest.TestCase):
+    def test_spec_details_exclude_warmup_and_count_prefixes(self):
+        def reply(n):
+            row = dict(
+                token_ids=[1, 2, 3],
+                q=[0.8, 0.7, 0.6],
+                p=[0.7, 0.6, 0.5],
+                accepted_length=n,
+            )
+            return Generation.from_response(
+                {"meta_info": {"spec_verify_ct": 1, "spec_trace": [row]}}
+            )
+
+        client = FakeClient(responses=[reply(n) for n in [3, 3, 0, 1]])
+        task = _runner(ChatTask(), client)
+        with tempfile.TemporaryDirectory() as d:
+            task.details = SpecDetails(os.path.join(d, "trace.jsonl"), {"task": "chat"})
+            task.run()
+            with open(task.details.path) as f:
+                first, second, summary = map(json.loads, f)
+        self.assertEqual([first["turn"], second["turn"]], [0, 1])
+        self.assertEqual(first["rounds"][0]["q"], [0.8, 0.7, 0.6])
+        self.assertEqual(second["rounds"][0]["p"], [0.7, 0.6, 0.5])
+        self.assertEqual(summary["verify_count"], 2)
+        self.assertEqual(summary["acceptance_rate"], [0.5, 0, 0])
+        self.assertEqual(summary["conditional_acceptance_rate"], [0.5, 0, None])
+
+    def test_missing_rounds_fail_instead_of_reporting_zero_acceptance(self):
+        with self.assertRaisesRegex(RuntimeError, "spec_trace"):
+            SpecDetails("unused", {}).request(0, 0, [], 1)
+
     def test_warmup_is_excluded_from_totals_and_flushes_cache(self):
         samples = [Sample(turns=["q"], label="4") for _ in range(3)]
         client = FakeClient()

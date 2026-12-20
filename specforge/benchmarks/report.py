@@ -14,7 +14,50 @@ import json
 import os
 import time
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from typing import Any, Dict, List, Optional
+
+
+@dataclass
+class SpecDetails:
+    """Stream completed requests and count accepted prefixes for one task."""
+
+    path: str
+    context: dict[str, Any]
+    counts: list[int] = field(default_factory=list)
+
+    def write(self, **record):
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(json.dumps({**self.context, **record}, allow_nan=False) + "\n")
+
+    def request(self, sample, turn, rounds, verify_count):
+        if len(rounds) != (verify_count or 0):
+            raise RuntimeError(
+                "Missing or incomplete spec_trace. Use the bundled SGLang with SGLANG_SPEC_TRACE=1."
+            )
+        for row in rounds:
+            width = len(row["token_ids"])
+            if not self.counts:
+                self.counts = [0] * (width + 1)
+            if (
+                width + 1 != len(self.counts)
+                or not 0 <= row["accepted_length"] <= width
+            ):
+                raise ValueError("Expected fixed-width speculative verification")
+            for i in range(row["accepted_length"] + 1):
+                self.counts[i] += 1
+        self.write(type="request", sample=sample, turn=turn, rounds=rounds)
+
+    def summary(self):
+        c = self.counts  # c[i] counts rounds that accepted at least i proposals.
+        self.write(
+            type="summary",
+            verify_count=c[0] if c else 0,
+            acceptance_rate=[n / c[0] for n in c[1:]],
+            conditional_acceptance_rate=[
+                n / prev if prev else None for prev, n in zip(c, c[1:])
+            ],
+        )
 
 
 @dataclass
@@ -70,10 +113,16 @@ class BenchmarkReport:
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
-    def write(self, output_dir: str, name: str) -> str:
+    @cached_property
+    def _stamp(self) -> str:
+        return time.strftime("%Y%m%d_%H%M%S")
+
+    def stem(self, output_dir: str, name: str) -> str:
         os.makedirs(output_dir, exist_ok=True)
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        path = os.path.join(output_dir, f"{name}_{stamp}.json")
+        return os.path.join(output_dir, f"{name}_{self._stamp}")
+
+    def write(self, output_dir: str, name: str) -> str:
+        path = self.stem(output_dir, name) + ".json"
         with open(path, "w", encoding="utf-8") as handle:
             json.dump(self.to_dict(), handle, indent=2, sort_keys=True)
             handle.write("\n")
@@ -132,4 +181,10 @@ def format_summary(report: BenchmarkReport) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["BenchmarkReport", "RunRecord", "TaskMetrics", "format_summary"]
+__all__ = [
+    "BenchmarkReport",
+    "RunRecord",
+    "SpecDetails",
+    "TaskMetrics",
+    "format_summary",
+]

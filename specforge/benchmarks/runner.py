@@ -30,6 +30,7 @@ from specforge.benchmarks.config import BenchmarkConfig, SpeculativeConfig, Task
 from specforge.benchmarks.report import (
     BenchmarkReport,
     RunRecord,
+    SpecDetails,
     TaskMetrics,
     format_summary,
 )
@@ -44,6 +45,7 @@ class RequestStats:
     completion_tokens: int
     spec_verify_count: Optional[int] = None
     spec_accept_length: Optional[float] = None
+    spec_trace: list[dict] | None = None
 
 
 @dataclass
@@ -82,6 +84,7 @@ class TaskRunner:
     concurrency: int
     warmup: bool = True
     progress: bool = True
+    details: SpecDetails | None = None
 
     def run(self) -> TaskMetrics:
         samples = self.task.samples()
@@ -93,6 +96,8 @@ class TaskRunner:
         start = time.perf_counter()
         outcomes = self._run_batch(samples, timed=True)
         elapsed = time.perf_counter() - start
+        if self.details:
+            self.details.summary()
         return self._aggregate(samples, outcomes, elapsed)
 
     def _run_batch(self, samples: List[Sample], timed: bool) -> List[SampleOutcome]:
@@ -112,7 +117,13 @@ class TaskRunner:
                 label = self.task.name + ("" if timed else " (warmup)")
                 iterator = tqdm(iterator, total=len(futures), desc=label, leave=False)
             for future in iterator:
-                outcomes[futures[future]] = future.result()
+                index = futures[future]
+                outcome = outcomes[index] = future.result()
+                if timed and self.details and not outcome.failed:
+                    for turn, req in enumerate(outcome.requests):
+                        rounds = req.spec_trace or []
+                        self.details.request(index, turn, rounds, req.spec_verify_count)
+                        rounds.clear()
         except BaseException:
             interrupted = True
             stop_event.set()
@@ -143,6 +154,7 @@ class TaskRunner:
                             completion_tokens=generation.completion_tokens,
                             spec_verify_count=generation.spec_verify_count,
                             spec_accept_length=generation.spec_accept_length,
+                            spec_trace=generation.spec_trace,
                         )
                     )
                 return outcome
@@ -171,6 +183,7 @@ class TaskRunner:
                         completion_tokens=generation.completion_tokens,
                         spec_verify_count=generation.spec_verify_count,
                         spec_accept_length=generation.spec_accept_length,
+                        spec_trace=generation.spec_trace,
                     )
                 )
             return outcome
@@ -299,6 +312,18 @@ def run_tasks(
     for spec in config.tasks:
         label = f"[{entry.describe() if entry else 'server'}] {spec.name}"
         print(f"Running {label} (num_samples={spec.num_samples or 'all'})")
+        details = None
+        if config.save_spec_details and (entry is None or entry.enabled):
+            details = SpecDetails(
+                report.stem(config.output.dir, config.output.name) + ".jsonl",
+                dict(
+                    config=entry.describe() if entry else "server",
+                    draft_model=(entry and entry.draft_model) or config.draft_model,
+                    temperature=config.sampling.temperature,
+                    task=spec.path or spec.name,
+                ),
+            )
+            print(f"Writing speculative details to {details.path}")
         with build_task(spec, config.seed) as task:
             metrics = TaskRunner(
                 task=task,
@@ -308,6 +333,7 @@ def run_tasks(
                 concurrency=concurrency,
                 warmup=config.warmup,
                 progress=progress,
+                details=details,
             ).run()
         client.flush_cache()
         report.runs.append(
@@ -343,7 +369,11 @@ def run_benchmark(config: BenchmarkConfig, progress: bool = True) -> BenchmarkRe
             server = ManagedServer(
                 client,
                 build_server_args(config, entry),
-                env=config.server.env,
+                env=(
+                    {**config.server.env, "SGLANG_SPEC_TRACE": "1"}
+                    if config.save_spec_details and entry.enabled
+                    else config.server.env
+                ),
                 launch_timeout_seconds=config.server.launch_timeout_seconds,
             )
             with server:

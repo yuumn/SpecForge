@@ -61,6 +61,7 @@ class Generation:
     spec_verify_count: Optional[int] = None
     #: Server-reported mean accepted tokens per verify; ``None`` without speculation.
     spec_accept_length: Optional[float] = None
+    spec_trace: list[dict] | None = None
 
     @classmethod
     def from_response(cls, payload: Dict[str, Any]) -> "Generation":
@@ -72,6 +73,7 @@ class Generation:
             completion_tokens=int(meta.get("completion_tokens", 0)),
             spec_verify_count=int(verify) if verify is not None else None,
             spec_accept_length=float(accept) if accept is not None else None,
+            spec_trace=meta.get("spec_trace"),
         )
 
 

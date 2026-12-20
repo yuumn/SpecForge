@@ -38,6 +38,7 @@ class BenchmarkCliTest(unittest.TestCase):
                     "--base-url",
                     "http://localhost:1",
                     "--trust-remote-code",
+                    "--save-spec-details",
                     "sampling.temperature=0.5",
                 ]
             )
@@ -49,6 +50,7 @@ class BenchmarkCliTest(unittest.TestCase):
         self.assertEqual(config.tasks[1].subset, ["accountant"])
         self.assertEqual(config.server.base_url, "http://localhost:1")
         self.assertTrue(config.trust_remote_code)
+        self.assertTrue(config.save_spec_details)
         self.assertFalse(config.enable_thinking)
         self.assertEqual(config.sampling.temperature, 0.5)
 

@@ -324,6 +324,7 @@ class BenchmarkConfig(StrictModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     sampling: SamplingConfig = Field(default_factory=SamplingConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
+    save_spec_details: bool = False
     #: Concurrent requests during the timed phase.
     concurrency: int = Field(default=1, gt=0)
     #: Send one concurrency-sized untimed batch before measuring.
@@ -350,6 +351,12 @@ class BenchmarkConfig(StrictModel):
         if not self.matrix:
             raise ValueError("matrix must list at least one entry when launching")
         for entry in self.matrix:
+            if (
+                self.save_spec_details
+                and entry.algorithm in EAGLE_ALGORITHMS
+                and entry.topk != 1
+            ):
+                raise ValueError("--save-spec-details requires topk=1 for EAGLE chains")
             if entry.enabled and not (entry.draft_model or self.draft_model):
                 raise ValueError(
                     "draft_model is required to launch a speculative server "
@@ -399,6 +406,7 @@ CLI_FIELD_PATHS = {
     "max_new_tokens": "sampling.max_new_tokens",
     "output_dir": "output.dir",
     "name": "output.name",
+    "save_spec_details": "save_spec_details",
     "trust_remote_code": "trust_remote_code",
     "enable_thinking": "enable_thinking",
 }

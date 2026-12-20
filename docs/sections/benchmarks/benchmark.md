@@ -186,6 +186,30 @@ tasks:
   the samples that succeeded. The report is still written and the command
   exits with status 1.
 
+## Per-position probabilities and acceptance
+
+Add `--save-spec-details` (YAML `save_spec_details: true`) to write a
+same-stem JSONL next to the JSON report. Use the bundled SGLang with
+`server.launch: true`, or start it with `SGLANG_SPEC_TRACE=1`. Supported
+configurations are static EAGLE3.1 chains (`EAGLE3`, `topk: 1`), DFlash
+and DFlash2 (`DFLASH`), and DSpark (`DSPARK`). For seven proposals use
+EAGLE3 steps 7 and draft_tokens 8, DFlash block_size 8, or DSpark block_size 7.
+
+- Each `request` line identifies the configuration, task, zero-based sample
+  and turn. Each entry of `rounds` contains aligned `token_ids`, draft `q`,
+  target `p`, and `accepted_length` excluding the bonus. Arrays start with
+  the first proposal. Scores after a rejection condition on the proposed
+  prefix and do not represent further acceptance decisions.
+- Each task's `summary` gives `acceptance_rate` (fraction of rounds accepting
+  through each position) and `conditional_acceptance_rate` (fraction among
+  rounds accepting the preceding prefix, or null if none). Warmup, failed
+  samples and target-only entries are excluded.
+
+Greedy choices report softmax confidence before argmax. Sampled choices
+use the sampling distribution. DFlash2 draft scores are normalized over
+the selector candidates. Tracing adds GPU synchronization and can disable
+graph optimizations. Leave it off for throughput measurements.
+
 ## Comparing results
 
 Measure target-only and speculative decoding with the same target revision,

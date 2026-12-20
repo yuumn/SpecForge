@@ -362,6 +362,12 @@ def export(
 @click.option("--max-new-tokens", type=int, default=None)
 @click.option("--output-dir", default=None, metavar="PATH")
 @click.option("--name", default=None, help="Report file name prefix.")
+@click.option(
+    "--save-spec-details",
+    is_flag=True,
+    default=None,
+    help="Save draft and target token probabilities and position acceptance rates as JSONL.",
+)
 @click.option("--trust-remote-code", is_flag=True, default=None)
 @click.option("--enable-thinking", is_flag=True, default=None)
 @click.option("--list-tasks", is_flag=True, help="Print the available tasks and exit.")
