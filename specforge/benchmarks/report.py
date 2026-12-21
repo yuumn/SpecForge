@@ -30,23 +30,37 @@ class SpecDetails:
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps({**self.context, **record}, allow_nan=False) + "\n")
 
-    def request(self, sample, turn, rounds, verify_count):
+    def request(self, sample, turn, rounds, verify_count, output_ids):
         if len(rounds) != (verify_count or 0):
             raise RuntimeError(
                 "Missing or incomplete spec_trace. Use the bundled SGLang with SGLANG_SPEC_TRACE=1."
             )
+        offset = 1  # Prefill emits the first token before verification starts.
         for row in rounds:
             width = len(row["token_ids"])
+            accepted = row["accepted_length"]
             if not self.counts:
                 self.counts = [0] * (width + 1)
-            if (
-                width + 1 != len(self.counts)
-                or not 0 <= row["accepted_length"] <= width
-            ):
+            if width + 1 != len(self.counts) or not 0 <= accepted <= width:
                 raise ValueError("Expected fixed-width speculative verification")
-            for i in range(row["accepted_length"] + 1):
+            # EOS or the length limit can truncate the last verification round.
+            emitted = output_ids[offset : offset + accepted]
+            if offset >= len(output_ids) or emitted != row["token_ids"][: len(emitted)]:
+                raise ValueError("spec_trace does not match output_ids")
+            offset += accepted
+            key = "bonus_token_id" if accepted == width else "replacement_token_id"
+            row[key] = output_ids[offset] if offset < len(output_ids) else None
+            offset += 1
+            for i in range(accepted + 1):
                 self.counts[i] += 1
-        self.write(type="request", sample=sample, turn=turn, rounds=rounds)
+        self.write(
+            type="request",
+            sample=sample,
+            turn=turn,
+            rounds=rounds,
+            prefill_token_id=output_ids[0] if output_ids else None,
+            output_ids=output_ids,
+        )
 
     def summary(self):
         c = self.counts  # c[i] counts rounds that accepted at least i proposals.

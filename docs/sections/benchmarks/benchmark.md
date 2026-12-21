@@ -196,10 +196,15 @@ and DFlash2 (`DFLASH`), and DSpark (`DSPARK`). For seven proposals use
 EAGLE3 steps 7 and draft_tokens 8, DFlash block_size 8, or DSpark block_size 7.
 
 - Each `request` line identifies the configuration, task, zero-based sample
-  and turn. Each entry of `rounds` contains aligned `token_ids`, draft `q`,
+  and turn. `output_ids` contains the complete generated sequence, excluding
+  the prompt. `prefill_token_id` is its first token, or null for empty output.
+- Each entry of `rounds` contains aligned `token_ids`, draft `q`,
   target `p`, and `accepted_length` excluding the bonus. Arrays start with
   the first proposal. Scores after a rejection condition on the proposed
   prefix and do not represent further acceptance decisions.
+  The target token following the accepted prefix is `replacement_token_id`
+  on rejection or `bonus_token_id` on full acceptance. This field is null
+  if generation stopped before that token was emitted.
 - Each task's `summary` gives `acceptance_rate` (fraction of rounds accepting
   through each position) and `conditional_acceptance_rate` (fraction among
   rounds accepting the preceding prefix, or null if none). Warmup, failed

@@ -366,7 +366,7 @@ def export(
     "--save-spec-details",
     is_flag=True,
     default=None,
-    help="Save draft and target token probabilities and position acceptance rates as JSONL.",
+    help="Save output token IDs, draft and target probabilities, and acceptance rates as JSONL.",
 )
 @click.option("--trust-remote-code", is_flag=True, default=None)
 @click.option("--enable-thinking", is_flag=True, default=None)

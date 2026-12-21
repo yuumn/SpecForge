@@ -46,6 +46,7 @@ class RequestStats:
     spec_verify_count: Optional[int] = None
     spec_accept_length: Optional[float] = None
     spec_trace: list[dict] | None = None
+    output_ids: list[int] | None = None
 
 
 @dataclass
@@ -122,8 +123,13 @@ class TaskRunner:
                 if timed and self.details and not outcome.failed:
                     for turn, req in enumerate(outcome.requests):
                         rounds = req.spec_trace or []
-                        self.details.request(index, turn, rounds, req.spec_verify_count)
+                        if req.output_ids is None:
+                            raise RuntimeError("Missing output_ids in SGLang response")
+                        self.details.request(
+                            index, turn, rounds, req.spec_verify_count, req.output_ids
+                        )
                         rounds.clear()
+                        req.output_ids.clear()
         except BaseException:
             interrupted = True
             stop_event.set()
@@ -155,6 +161,7 @@ class TaskRunner:
                             spec_verify_count=generation.spec_verify_count,
                             spec_accept_length=generation.spec_accept_length,
                             spec_trace=generation.spec_trace,
+                            output_ids=generation.output_ids if self.details else None,
                         )
                     )
                 return outcome
@@ -184,6 +191,7 @@ class TaskRunner:
                         spec_verify_count=generation.spec_verify_count,
                         spec_accept_length=generation.spec_accept_length,
                         spec_trace=generation.spec_trace,
+                        output_ids=generation.output_ids if self.details else None,
                     )
                 )
             return outcome

@@ -136,7 +136,10 @@ class TaskRunnerTest(unittest.TestCase):
                 accepted_length=n,
             )
             return Generation.from_response(
-                {"meta_info": {"spec_verify_ct": 1, "spec_trace": [row]}}
+                {
+                    "output_ids": [9, *row["token_ids"][:n], 0],
+                    "meta_info": {"spec_verify_ct": 1, "spec_trace": [row]},
+                }
             )
 
         client = FakeClient(responses=[reply(n) for n in [3, 3, 0, 1]])
@@ -147,15 +150,35 @@ class TaskRunnerTest(unittest.TestCase):
             with open(task.details.path) as f:
                 first, second, summary = map(json.loads, f)
         self.assertEqual([first["turn"], second["turn"]], [0, 1])
+        self.assertEqual(first["prefill_token_id"], 9)
+        self.assertEqual(first["rounds"][0]["replacement_token_id"], 0)
+        self.assertEqual(second["output_ids"], [9, 1, 0])
+        self.assertEqual(second["rounds"][0]["replacement_token_id"], 0)
         self.assertEqual(first["rounds"][0]["q"], [0.8, 0.7, 0.6])
         self.assertEqual(second["rounds"][0]["p"], [0.7, 0.6, 0.5])
         self.assertEqual(summary["verify_count"], 2)
         self.assertEqual(summary["acceptance_rate"], [0.5, 0, 0])
         self.assertEqual(summary["conditional_acceptance_rate"], [0.5, 0, None])
 
+    def test_spec_details_bonus_replacement_and_truncated_round(self):
+        rounds = [dict(token_ids=[1, 2], accepted_length=n) for n in (2, 1, 2)]
+        ids = [9, 1, 2, 8, 1, 7, 1]
+        with tempfile.TemporaryDirectory() as d:
+            details = SpecDetails(os.path.join(d, "trace.jsonl"), {})
+            details.request(0, 0, rounds, 3, ids)
+            details.request(1, 0, [], 0, [5])
+            with open(details.path) as f:
+                request, prefill_only = map(json.loads, f)
+        self.assertEqual(request["output_ids"], ids)
+        full, partial, truncated = request["rounds"]
+        self.assertEqual(full["bonus_token_id"], 8)
+        self.assertEqual(partial["replacement_token_id"], 7)
+        self.assertIsNone(truncated["bonus_token_id"])
+        self.assertEqual(prefill_only["prefill_token_id"], 5)
+
     def test_missing_rounds_fail_instead_of_reporting_zero_acceptance(self):
         with self.assertRaisesRegex(RuntimeError, "spec_trace"):
-            SpecDetails("unused", {}).request(0, 0, [], 1)
+            SpecDetails("unused", {}).request(0, 0, [], 1, [5])
 
     def test_warmup_is_excluded_from_totals_and_flushes_cache(self):
         samples = [Sample(turns=["q"], label="4") for _ in range(3)]
