@@ -63,6 +63,7 @@ class Generation:
     spec_accept_length: Optional[float] = None
     spec_trace: list[dict] | None = None
     output_ids: list[int] | None = None
+    prefill_top_tokens: dict | None = None
 
     @classmethod
     def from_response(cls, payload: Dict[str, Any]) -> "Generation":
@@ -75,6 +76,7 @@ class Generation:
             spec_verify_count=int(verify) if verify is not None else None,
             spec_accept_length=float(accept) if accept is not None else None,
             spec_trace=meta.get("spec_trace"),
+            prefill_top_tokens=(meta.get("prefill_top_tokens") or [None])[-1],
             output_ids=payload.get("output_ids"),
         )
 

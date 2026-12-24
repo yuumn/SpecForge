@@ -205,6 +205,18 @@ EAGLE3 steps 7 and draft_tokens 8, DFlash block_size 8, or DSpark block_size 7.
   The target token following the accepted prefix is `replacement_token_id`
   on rejection or `bonus_token_id` on full acceptance. This field is null
   if generation stopped before that token was emitted.
+- `prefill_top_tokens` covers the first output token. Each round has a
+  `target_top_tokens` list aligned with all proposed positions, plus
+  `bonus_top_tokens` on full acceptance. Each position stores exactly 32
+  `token_ids` and matching `probs`, highest probability first, even when one
+  token already exceeds 0.99. These are full-vocabulary softmax probabilities
+  after temperature scaling (unscaled for greedy), before top-k/top-p filtering.
+  They are not renormalized over the 32 entries. If their sum is below the
+  desired threshold, the required count is greater than 32.
+- To analyze generated positions, start with prefill, then take the first
+  `accepted_length` entries per round and the next entry for a replacement
+  or the bonus distribution on full acceptance. Stop at the length of
+  `output_ids` to account for truncated final rounds.
 - Each task's `summary` gives `acceptance_rate` (fraction of rounds accepting
   through each position) and `conditional_acceptance_rate` (fraction among
   rounds accepting the preceding prefix, or null if none). Warmup, failed

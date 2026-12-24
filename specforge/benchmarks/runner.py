@@ -47,6 +47,7 @@ class RequestStats:
     spec_accept_length: Optional[float] = None
     spec_trace: list[dict] | None = None
     output_ids: list[int] | None = None
+    prefill_top_tokens: dict | None = None
 
 
 @dataclass
@@ -125,8 +126,18 @@ class TaskRunner:
                         rounds = req.spec_trace or []
                         if req.output_ids is None:
                             raise RuntimeError("Missing output_ids in SGLang response")
+                        if req.output_ids and not req.prefill_top_tokens:
+                            raise RuntimeError(
+                                "Missing prefill_top_tokens. Restart the bundled SGLang "
+                                "server with SGLANG_SPEC_TRACE=1."
+                            )
                         self.details.request(
-                            index, turn, rounds, req.spec_verify_count, req.output_ids
+                            index,
+                            turn,
+                            rounds,
+                            req.spec_verify_count,
+                            req.output_ids,
+                            prefill_top_tokens=req.prefill_top_tokens,
                         )
                         rounds.clear()
                         req.output_ids.clear()
@@ -161,6 +172,7 @@ class TaskRunner:
                             spec_verify_count=generation.spec_verify_count,
                             spec_accept_length=generation.spec_accept_length,
                             spec_trace=generation.spec_trace,
+                            prefill_top_tokens=generation.prefill_top_tokens,
                             output_ids=generation.output_ids if self.details else None,
                         )
                     )
@@ -191,6 +203,7 @@ class TaskRunner:
                         spec_verify_count=generation.spec_verify_count,
                         spec_accept_length=generation.spec_accept_length,
                         spec_trace=generation.spec_trace,
+                        prefill_top_tokens=generation.prefill_top_tokens,
                         output_ids=generation.output_ids if self.details else None,
                     )
                 )

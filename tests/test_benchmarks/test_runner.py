@@ -128,8 +128,12 @@ def _runner(task, client, concurrency=2, warmup=True):
 
 class TaskRunnerTest(unittest.TestCase):
     def test_spec_details_exclude_warmup_and_count_prefixes(self):
+        top = dict(token_ids=list(range(32)), probs=[0.025] * 32)
+
         def reply(n):
             row = dict(
+                target_top_tokens=[top] * 3,
+                bonus_top_tokens=top if n == 3 else None,
                 token_ids=[1, 2, 3],
                 q=[0.8, 0.7, 0.6],
                 p=[0.7, 0.6, 0.5],
@@ -138,7 +142,11 @@ class TaskRunnerTest(unittest.TestCase):
             return Generation.from_response(
                 {
                     "output_ids": [9, *row["token_ids"][:n], 0],
-                    "meta_info": {"spec_verify_ct": 1, "spec_trace": [row]},
+                    "meta_info": {
+                        "spec_verify_ct": 1,
+                        "spec_trace": [row],
+                        "prefill_top_tokens": [top],
+                    },
                 }
             )
 
@@ -151,6 +159,8 @@ class TaskRunnerTest(unittest.TestCase):
                 first, second, summary = map(json.loads, f)
         self.assertEqual([first["turn"], second["turn"]], [0, 1])
         self.assertEqual(first["prefill_token_id"], 9)
+        self.assertEqual(first["prefill_top_tokens"], top)
+        self.assertEqual(second["rounds"][0]["target_top_tokens"], [top] * 3)
         self.assertEqual(first["rounds"][0]["replacement_token_id"], 0)
         self.assertEqual(second["output_ids"], [9, 1, 0])
         self.assertEqual(second["rounds"][0]["replacement_token_id"], 0)

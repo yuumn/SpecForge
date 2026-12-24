@@ -30,7 +30,9 @@ class SpecDetails:
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(json.dumps({**self.context, **record}, allow_nan=False) + "\n")
 
-    def request(self, sample, turn, rounds, verify_count, output_ids):
+    def request(
+        self, sample, turn, rounds, verify_count, output_ids, *, prefill_top_tokens=None
+    ):
         if len(rounds) != (verify_count or 0):
             raise RuntimeError(
                 "Missing or incomplete spec_trace. Use the bundled SGLang with SGLANG_SPEC_TRACE=1."
@@ -59,6 +61,7 @@ class SpecDetails:
             turn=turn,
             rounds=rounds,
             prefill_token_id=output_ids[0] if output_ids else None,
+            prefill_top_tokens=prefill_top_tokens,
             output_ids=output_ids,
         )
 
