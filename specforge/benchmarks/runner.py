@@ -26,7 +26,12 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from specforge.benchmarks.client import PromptRenderer, SGLangClient
-from specforge.benchmarks.config import BenchmarkConfig, SpeculativeConfig, TaskConfig
+from specforge.benchmarks.config import (
+    DFLASH_ALGORITHMS,
+    BenchmarkConfig,
+    SpeculativeConfig,
+    TaskConfig,
+)
 from specforge.benchmarks.report import (
     BenchmarkReport,
     RunRecord,
@@ -330,6 +335,11 @@ def run_tasks(
 ) -> None:
     """Run every configured task against the current server, appending to report."""
     concurrency = (entry.batch_size if entry else None) or config.concurrency
+    draft_flags = (
+        {"greedy_draft": True}
+        if config.greedy_draft and entry and entry.algorithm in DFLASH_ALGORITHMS
+        else {}
+    )
     for spec in config.tasks:
         label = f"[{entry.describe() if entry else 'server'}] {spec.name}"
         print(f"Running {label} (num_samples={spec.num_samples or 'all'})")
@@ -342,6 +352,7 @@ def run_tasks(
                     draft_model=(entry and entry.draft_model) or config.draft_model,
                     temperature=config.sampling.temperature,
                     task=spec.path or spec.name,
+                    **draft_flags,
                 ),
             )
             print(f"Writing speculative details to {details.path}")
@@ -360,7 +371,11 @@ def run_tasks(
         report.runs.append(
             RunRecord(
                 config=(
-                    {"label": entry.describe(), **entry.model_dump(exclude={"label"})}
+                    {
+                        "label": entry.describe(),
+                        **entry.model_dump(exclude={"label"}),
+                        **draft_flags,
+                    }
                     if entry
                     else None
                 ),
@@ -387,14 +402,15 @@ def run_benchmark(config: BenchmarkConfig, progress: bool = True) -> BenchmarkRe
     )
     if config.server.launch:
         for entry in config.matrix:
+            env = dict(config.server.env)
+            if config.save_spec_details and entry.enabled:
+                env["SGLANG_SPEC_TRACE"] = "1"
+            if config.greedy_draft and entry.algorithm in DFLASH_ALGORITHMS:
+                env["SGLANG_SPEC_GREEDY_DRAFT"] = "1"
             server = ManagedServer(
                 client,
                 build_server_args(config, entry),
-                env=(
-                    {**config.server.env, "SGLANG_SPEC_TRACE": "1"}
-                    if config.save_spec_details and entry.enabled
-                    else config.server.env
-                ),
+                env=env,
                 launch_timeout_seconds=config.server.launch_timeout_seconds,
             )
             with server:

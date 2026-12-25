@@ -660,6 +660,24 @@ class RunBenchmarkTest(unittest.TestCase):
                     run_benchmark(config, progress=False)
             renderer.assert_not_called()
 
+    def test_greedy_draft_env_is_scoped_to_supported_entries(self):
+        config = BenchmarkConfig.model_validate({
+            "model": "m", "draft_model": "d", "tasks": [{"name": "gsm8k"}],
+            "server": {"launch": True, "env": {"KEEP": "yes"}},
+            "matrix": [{}, {"algorithm": "DFLASH"}, {"algorithm": "DSPARK"}],
+            "greedy_draft": True, "save_spec_details": True,
+        })
+        with (
+            mock.patch.object(runner_module, "PromptRenderer"),
+            mock.patch.object(runner_module, "ManagedServer") as server,
+            mock.patch.object(runner_module, "run_tasks"),
+        ):
+            run_benchmark(config, progress=False)
+        envs = [call.kwargs["env"] for call in server.call_args_list]
+        enabled = {"KEEP": "yes", "SGLANG_SPEC_TRACE": "1", "SGLANG_SPEC_GREEDY_DRAFT": "1"}
+        self.assertEqual(envs, [{"KEEP": "yes"}, enabled, enabled])
+        self.assertEqual(config.server.env, {"KEEP": "yes"})
+
     def test_matrix_run_launches_one_server_per_entry(self):
         config = BenchmarkConfig.model_validate(
             {

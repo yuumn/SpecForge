@@ -325,6 +325,7 @@ class BenchmarkConfig(StrictModel):
     sampling: SamplingConfig = Field(default_factory=SamplingConfig)
     output: OutputConfig = Field(default_factory=OutputConfig)
     save_spec_details: bool = False
+    greedy_draft: bool = False
     #: Concurrent requests during the timed phase.
     concurrency: int = Field(default=1, gt=0)
     #: Send one concurrency-sized untimed batch before measuring.
@@ -340,6 +341,11 @@ class BenchmarkConfig(StrictModel):
     @model_validator(mode="after")
     def _check_matrix(self) -> "BenchmarkConfig":
         if not self.server.launch:
+            if self.greedy_draft:
+                raise ValueError(
+                    "--greedy-draft requires server.launch=true. For an external server "
+                    "start SGLang with SGLANG_SPEC_GREEDY_DRAFT=1."
+                )
             if self.matrix is not None:
                 raise ValueError(
                     "matrix is only used when server.launch is true; a running "
@@ -350,6 +356,10 @@ class BenchmarkConfig(StrictModel):
             self.matrix = [SpeculativeConfig()]
         if not self.matrix:
             raise ValueError("matrix must list at least one entry when launching")
+        if self.greedy_draft and not any(
+            entry.algorithm in DFLASH_ALGORITHMS for entry in self.matrix
+        ):
+            raise ValueError("--greedy-draft requires a DFLASH or DSPARK matrix entry")
         for entry in self.matrix:
             if (
                 self.save_spec_details
@@ -407,6 +417,7 @@ CLI_FIELD_PATHS = {
     "output_dir": "output.dir",
     "name": "output.name",
     "save_spec_details": "save_spec_details",
+    "greedy_draft": "greedy_draft",
     "trust_remote_code": "trust_remote_code",
     "enable_thinking": "enable_thinking",
 }

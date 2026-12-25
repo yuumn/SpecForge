@@ -186,6 +186,26 @@ tasks:
   the samples that succeeded. The report is still written and the command
   exits with status 1.
 
+## Greedy draft with a sampled target
+
+With the bundled SGLang and `server.launch: true`, pass `--greedy-draft` (YAML
+`greedy_draft: true`) to choose the highest-scoring candidate at each DFlash2
+selector step or the highest corrected logit at each DSpark Markov step.
+The default is off. Plain DFlash already drafts greedily. Other algorithms in
+a mixed matrix keep their existing behavior.
+
+For example, append `--greedy-draft --save-spec-details sampling.temperature=1.0`
+to a benchmark invocation. Target temperature, top-k and top-p are unchanged.
+The verifier treats the proposal as a point mass. The recorded `q` remains
+the pre-argmax softmax confidence. The benchmark tags the affected report
+configurations and JSONL records with `greedy_draft: true`.
+
+For an external server, set `SGLANG_SPEC_GREEDY_DRAFT=1` at server startup
+instead of passing the benchmark flag. Add `SGLANG_SPEC_TRACE=1` on the server
+for `--save-spec-details`. The DSpark-only `SGLANG_DSPARK_USE_GREEDY_DRAFT=1`
+also supports tracing. DSpark tracing requires static verification and the
+standard Markov walk without the int8 optimization.
+
 ## Per-position probabilities and acceptance
 
 Add `--save-spec-details` (YAML `save_spec_details: true`) to write a

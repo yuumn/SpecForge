@@ -54,6 +54,20 @@ class BenchmarkCliTest(unittest.TestCase):
         self.assertFalse(config.enable_thinking)
         self.assertEqual(config.sampling.temperature, 0.5)
 
+    def test_greedy_draft_and_trace(self):
+        with mock.patch("specforge.benchmarks.runner.main", return_value=0) as run:
+            status = main([
+                "benchmark", "--model", "m", "--draft-model", "d",
+                "--task", "gsm8k:1", "--launch-server",
+                "--greedy-draft", "--save-spec-details",
+                'matrix=[{"algorithm":"DSPARK"}]', "sampling.temperature=1.0",
+            ])
+        self.assertEqual(status, 0)
+        config = run.call_args.args[0]
+        self.assertTrue(config.greedy_draft)
+        self.assertTrue(config.save_spec_details)
+        self.assertEqual(config.sampling.temperature, 1.0)
+
     def test_invalid_config_is_a_usage_error(self):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr):

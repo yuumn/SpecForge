@@ -368,6 +368,12 @@ def export(
     default=None,
     help="Save output IDs, draft and target scores, target top-32 IDs and probabilities, and acceptance rates as JSONL.",
 )
+@click.option(
+    "--greedy-draft",
+    is_flag=True,
+    default=None,
+    help="Force argmax proposals on supported draft models without changing target sampling.",
+)
 @click.option("--trust-remote-code", is_flag=True, default=None)
 @click.option("--enable-thinking", is_flag=True, default=None)
 @click.option("--list-tasks", is_flag=True, help="Print the available tasks and exit.")
